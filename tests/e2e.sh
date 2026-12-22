@@ -149,12 +149,20 @@ no_units() {
     return 1
   }
 }
-# The jobs' workers (Runner.Worker) running on this machine, and true once there are $1 of them
-worker_pids() { pgrep -x Runner.Worker || true; }
+# The jobs' workers: processes named Runner.Worker in the container's PID namespace (pgrep alone also finds the worker
+# of the CI job that runs this test), and true once there are $1 of them
+worker_pids() {
+  local ns pid
+  ns=$(readlink "/proc/$(machinectl show node-runner --property=Leader --value 2>/dev/null)/ns/pid") || return 0
+  for pid in $(pgrep -x Runner.Worker); do
+    [[ $(readlink "/proc/$pid/ns/pid" 2>/dev/null) == "$ns" ]] && echo "$pid"
+  done
+  return 0
+}
 workers() { (($(worker_pids | wc -l) == $1)); }
 # true when every worker runs in node-runner.service's cgroup or below it, so that its limits hold for them together
 workers_in_service_cgroup() {
-  local cg pid path
+  local cg pid path n=0
   cg=$(systemctl show node-runner --property=ControlGroup --value)
   [[ -n $cg ]] || return 1
   for pid in $(worker_pids); do
@@ -163,7 +171,9 @@ workers_in_service_cgroup() {
       printf '      worker %s runs in %s, not under %s\n' "$pid" "$path" "$cg"
       return 1
     }
+    n=$((n + 1))
   done
+  ((n > 0))
 }
 # The container's size in a job: GB, as df rounds them up
 disk_in_job() { in_job 'df -BG --output=size / | tail -n 1 | tr -dc 0-9'; }
