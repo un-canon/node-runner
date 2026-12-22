@@ -3,7 +3,7 @@
 Mistakes and surprises worth not repeating. Each entry: a one-sentence rule, why, the evidence, and how often it
 was seen (distinct days). A lesson seen on three days becomes a rule in AGENTS.md.
 
-## systemd-nspawn
+## systemd and systemd-nspawn
 
 **With `--private-users`, let nspawn create the network namespace (`--private-network`) and attach to it from the
 host; do not pass `--network-namespace-path`.** systemd 255 joins the given namespace after creating the user
@@ -22,6 +22,12 @@ gigabytes to `/tmp`; GitHub's runners keep it on disk.
 
 **A minbase debootstrap has no time zone data: use `--timezone=off`.**
 - 2026-12-22: "Failed to mount /etc/localtime". Seen 1×.
+
+**A oneshot service that commands start after each change needs `StartLimitIntervalSec=0`.** systemd refuses a
+sixth start within 10 s ("start-limit-hit"), marks the unit failed and drops that run.
+- 2026-12-22: the end-to-end test of reports, which starts the report service about once a second while it waits,
+  failed on CI (run 51063901002, ci package set) at "the journal says so once": both starts meant to bring a
+  refusal were refused by systemd instead (the base set passed). Seen 1×.
 
 ## pasta
 
@@ -68,7 +74,21 @@ fields with `os_release KEY`.
   generated rules. Seen 1×.
 
 **Associative array keys use `_`: shfmt rewrites `OPT[cpu-list]` to `OPT[cpu - list]`, an arithmetic subscript.**
-- 2026-12-22: every `--token-stdin` and `--cpu-list` lookup read an empty value after formatting. Seen 1×.
+A key that must hold `-` (a runner's instance name) is quoted, `["example-one"]`. A test file that fills an array
+the script declares declares it again (`declare -A OPT F`), or ShellCheck 0.11 takes its keys for variables (SC2154).
+- 2026-12-22: every `--token-stdin` and `--cpu-list` lookup read an empty value after formatting; later the same day
+  shfmt rewrote `REPO_OF=([example-one]=…)` in the report tests, and ShellCheck 0.11 (CI's; 0.9 said nothing) read
+  `F=([phase]=…)` as arithmetic. Seen 1×.
+
+**Feed a function that keeps state with `func < <(cmd)`, never `cmd | func`: a pipeline runs it in a subshell, and
+what it sets is lost.**
+- 2026-12-22: the first unit tests of the report's judge piped the events in and found no faults, though the events
+  were right; `cmd_report` already used process substitution. Seen 1×.
+
+**Tab is whitespace to `read`: with `IFS=$'\t'`, empty fields between tabs merge and the fields after them shift.**
+Lines with empty fields use a separator that is not whitespace (the report's state files use US, `\x1f`).
+- 2026-12-22: found while writing the report's state files, whose value, fix and job fields are often empty.
+  Seen 1×.
 
 **A background job of a non-interactive shell ignores SIGINT: stop it with SIGTERM.** bash sets SIGINT and SIGQUIT to
 ignored for asynchronous commands when job control is off, so the runners the start script starts would never see
