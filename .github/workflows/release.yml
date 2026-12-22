@@ -1,10 +1,18 @@
 name: release
+# Publishing a release on GitHub's release page (which makes the tag) or pushing a tag: either way the release gets
+# the script and its checksum, and is created when only the tag exists. A release made on the page starts this twice
+# (tag and release); the runs take turns and give the same result.
 on:
   push:
     tags: ['v*']
+  release:
+    types: [published]
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
 
 jobs:
   release:
@@ -29,4 +37,10 @@ jobs:
 
           SHA-256 of \`node-runner\`: \`$sha\`. See the README for the options and what jobs can and cannot do.
           NOTES
-          gh release create "$GITHUB_REF_NAME" node-runner --title "node-runner $GITHUB_REF_NAME" --notes-file notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # published from GitHub's release page, which made the tag: add the script and these notes to it
+            gh release upload "$GITHUB_REF_NAME" node-runner --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "node-runner $GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" node-runner --title "node-runner $GITHUB_REF_NAME" --notes-file notes.md
+          fi
