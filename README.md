@@ -69,6 +69,10 @@ sudo node-runner set --report URL    # report this node's faults to a monitor (o
 sudo node-runner uninstall           # remove the runner, the container and the service
 ```
 
+**State.** `status` says `online, idle`, `running a job`, `starting`, `stopping`, `paused`, `restarting after a
+failure`, or `stopped`: the node should run but does not; `sudo node-runner resume` starts it again, and
+`sudo node-runner logs` shows why it stopped.
+
 **CPUs.** `--cpus N` counts hardware threads, as `nproc` does. Whole cores are given first, starting from the
 highest-numbered core, so jobs and your own programs share as few cores as possible: on a 16-core, 32-thread processor
 `--cpus 8` is 4 whole cores. `--cores N` gives N whole cores with all their threads, and `--cpu-list 8-15,24-31`

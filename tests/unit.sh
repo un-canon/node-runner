@@ -487,6 +487,22 @@ if command -v jq >/dev/null; then
   ok json_ok '.name == "odd \"name\"" and (.faults | length == 1) and .faults[0].value == -75' "$report"
 fi
 
+it "status names the node's state from systemd's view of its service"
+eq "$(node_state active running 1 success 1)" 'running a job'
+eq "$(node_state active running 1 success 0)" 'online, idle'
+eq "$(node_state active running 0 success 0)" 'online, idle'
+eq "$(node_state activating start 1 success 0)" starting
+eq "$(node_state activating start-post 1 success 0)" starting
+eq "$(node_state activating auto-restart 1 exit-code 0)" 'restarting after a failure (exit-code)'
+eq "$(node_state activating auto-restart-queued 1 signal 0)" 'restarting after a failure (signal)'
+eq "$(node_state deactivating stop-sigterm 1 success 0)" stopping
+eq "$(node_state deactivating stop-sigterm 0 success 0)" stopping
+eq "$(node_state inactive dead 1 success 0)" stopped
+eq "$(node_state inactive dead 1 '' 0)" stopped
+eq "$(node_state failed failed 1 timeout 0)" 'stopped (timeout)'
+eq "$(node_state inactive dead 0 success 0)" paused
+eq "$(node_state failed failed 0 exit-code 0)" paused
+
 it "the phase comes from the command at work, a change that waits for the job, and the service's state"
 eq "$(report_phase install 0 0 0)" setting_up
 eq "$(report_phase register 0 1 1)" setting_up

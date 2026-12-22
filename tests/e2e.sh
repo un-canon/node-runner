@@ -131,6 +131,24 @@ gone() {
     }
   done
 }
+# A planned service that failed and whose file is gone, as 0.5.0 could leave one; true when systemd lists it as failed
+failed_planned_service() {
+  printf '[Service]\nType=oneshot\nExecStart=/bin/false\n' >/etc/systemd/system/node-runner-planned.service
+  systemctl daemon-reload
+  systemctl start node-runner-planned.service 2>/dev/null
+  rm /etc/systemd/system/node-runner-planned.service
+  systemctl daemon-reload
+  systemctl is-failed --quiet node-runner-planned.service
+}
+# true when systemd lists no node-runner unit, of any state
+no_units() {
+  local listed
+  listed=$(systemctl list-units --all --plain --no-legend 'node-runner*')
+  [[ -z $listed ]] || {
+    printf '      still listed: %s\n' "$listed"
+    return 1
+  }
+}
 # The container's size in a job: GB, as df rounds them up
 disk_in_job() { in_job 'df -BG --output=size / | tail -n 1 | tr -dc 0-9'; }
 # MB of this machine's disk that the container's image takes; true when that is less than $1
@@ -406,8 +424,10 @@ wait_for 90 "the other runner listens" listening_since "$heard" 1
 expect "status lists one runner" eq "$("$nr" status | grep -c 'runner   ')" 1
 
 step "upgrade runs the setup again"
+expect "systemd lists a failed planned service, its file gone" failed_planned_service
 heard=$(listening)
 expect "upgrade succeeds" "$nr" upgrade
+expect "it cleared the failed planned service" not systemctl is-failed --quiet node-runner-planned.service
 wait_for 90 "the runner listens after the upgrade" listening_since "$heard" 1
 expect "node-runner check passes after the upgrade" "$nr" check
 expect "the history survived" test "$(wc -l <"$history")" -ge 2
@@ -485,14 +505,25 @@ step "the container's disk"
 if [[ $disk == none ]]; then
   expect "status says the disk has no cap" bash -c "'$nr' status | grep -q 'disk     .*, no cap'"
   expect "the container's files are a directory" not mountpoint -q "$rootfs"
+  # a first cap stops the container, so it waits for the running job: what a busy node installed before caps gets
+  done_before=$(said 'fake runner: job done') failed_before=$(said 'fake runner: job failed')
+  echo 8 >"$runners/example-one/job"
+  wait_for 20 "a job is running" running_job
   before=$(invocation) heard=$(listening)
   "$nr" set --disk 8 >"$work/disk.log" 2>&1
   code=$?
   cat "$work/disk.log"
   expect "set --disk 8 succeeds" eq "$code" 0
-  expect "it moved the files into a disk of their own" grep -q "Moving the container's files" "$work/disk.log"
-  expect "the container stopped for it" test "$(invocation)" != "$before"
+  expect "it says why the change waits for the job" grep -q 'the container stops while its disk changes' "$work/disk.log"
+  expect "status shows the planned change" bash -c "'$nr' status | grep -q 'planned  disk no cap to 8 GB'"
+  wait_for 120 "the change was made once the job had finished" gone /etc/node-runner/planned.conf
+  expect "the job ended as a success" test "$(said 'fake runner: job done')" -ge $((done_before + 1))
+  expect "no job failed" eq "$(said 'fake runner: job failed')" "$failed_before"
+  expect "the planned service moved the files into a disk of their own" \
+    bash -c "journalctl -u node-runner-planned -o cat --no-pager | grep -q \"Moving the container's files\""
+  expect "the planned service did not fail" not systemctl is-failed --quiet node-runner-planned.service
   wait_for 90 "the runner listens again" listening_since "$heard" 1
+  expect "the container stopped for it" test "$(invocation)" != "$before"
   expect "nothing is left of the directory" gone /var/lib/node-runner/rootfs.directory
   expect "the history moved with it" test "$(wc -l <"$history")" -ge 2
 else
@@ -527,6 +558,8 @@ expect "taking the cap away is refused" test "$?" -ne 0
 
 # the container is stopped and its disk unmounted, as after a reboot
 systemctl stop node-runner
+expect "status says the node is stopped, and how to start it again" \
+  bash -c "'$nr' status | grep -A 1 'state    .*stopped' | grep -q 'start it again: sudo node-runner resume'"
 systemctl stop "$mount_unit"
 expect "the disk is unmounted" not mountpoint -q "$rootfs"
 heard=$(listening)
@@ -534,22 +567,27 @@ expect "the service starts" systemctl start node-runner
 expect "its disk was mounted for it" mountpoint -q "$rootfs"
 wait_for 90 "the runner listens again" listening_since "$heard" 1
 
-step "a smaller disk waits for the running job"
+step "a smaller disk waits for the running job, however long it runs"
 done_before=$(said 'fake runner: job done') failed_before=$(said 'fake runner: job failed')
-echo 8 >"$runners/example-one/job"
+# Longer than systemd's default start timeout (90 s) after the plan, as real jobs run: 0.5.0's planned service was
+# killed then, as it removed itself, before it started the runner again
+echo 100 >"$runners/example-one/job"
 wait_for 20 "a job is running" running_job
+heard=$(listening)
 "$nr" set --disk 9 >"$work/shrink.log" 2>&1
-code=$?
+code=$? planned_at=$(date +%s)
 cat "$work/shrink.log"
 expect "set --disk 9 succeeds" eq "$code" 0
 expect "it says why the change waits for the job" grep -q 'the container stops while its disk changes' "$work/shrink.log"
 expect "status shows the planned change" bash -c "'$nr' status | grep -q 'planned  disk 10 GB to 9 GB'"
 expect "the job still sees 10 GB" eq "$(disk_in_job)" 10
-heard=$(listening)
-wait_for 120 "the change was made once the job had finished" gone /etc/node-runner/planned.conf
+wait_for 180 "the change was made once the job had finished" gone /etc/node-runner/planned.conf
+waited=$(($(date +%s) - planned_at))
+expect "it waited longer than systemd's default start timeout (${waited}s)" test "$waited" -gt 90
 expect "the job ended as a success" test "$(said 'fake runner: job done')" -ge $((done_before + 1))
 expect "no job failed" eq "$(said 'fake runner: job failed')" "$failed_before"
 wait_for 90 "the runner listens again" listening_since "$heard" 1
+expect "the planned service did not fail" not systemctl is-failed --quiet node-runner-planned.service
 expect "jobs see a 9 GB disk" eq "$(disk_in_job)" 9
 expect "node-runner check passes" "$nr" check
 
@@ -781,6 +819,7 @@ expect "node-runner was not replaced" eq "$(version_of "$nr")" 9.9.9
 expect "set --auto-update on succeeds" "$nr" set --auto-update on
 
 step "uninstall"
+expect "systemd lists a failed planned service, its file gone" failed_planned_service
 expect "uninstall succeeds" "$nr" uninstall --yes
 expect "the service is gone" not systemctl cat node-runner.service
 expect "the update timer is gone" not systemctl cat node-runner-update.timer
@@ -794,5 +833,7 @@ expect "no files are left" gone /var/lib/node-runner /etc/node-runner /usr/local
   /etc/systemd/system/node-runner-report.timer
 expect "no pasta is left" eq "$(pasta_count)" 0
 expect "the machine is gone" not machinectl show node-runner
+# (systemd forgets units whose files are gone soon after its reload, and failed ones once told to)
+wait_for 10 "systemd lists no node-runner unit" no_units
 
 printf '\n\033[32mall end-to-end checks passed\033[0m\n'
