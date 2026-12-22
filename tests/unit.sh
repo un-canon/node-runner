@@ -207,14 +207,21 @@ eq "$( (parse_options --token ABC) 2>&1)" "$(printf '%serror:%s the token is nev
 it "the registration script passes the token in the environment only, never as an argument"
 declare -A NODE=([PROXY]='' [MIRROR]=x)
 ARCH=x64
-script=$(register_script example-repo https://github.com/example/repo box-node heavy '' AABBCCDDEEFFGGHHIIJJKKLLMM123)
+script=$(register_script example-repo https://github.com/example/repo box-node heavy '' AABBCCDDEEFFGGHHIIJJKKLLMM123 2)
 eq "$(grep -c "^export ACTIONS_RUNNER_INPUT_TOKEN='AABBCCDDEEFFGGHHIIJJKKLLMM123'$" <<<"$script")" 1
 eq "$(grep -c 'AABBCCDDEEFFGGHHIIJJKKLLMM123' <<<"$script")" 1
 eq "$(grep -c '^unset ACTIONS_RUNNER_INPUT_TOKEN$' <<<"$script")" 1
 
 it "every registration gets the node-runner label, before the owner's own labels"
 eq "$(grep -c -- "--labels 'node-runner,heavy'" <<<"$script")" 1
-eq "$(grep -c -- "--labels 'node-runner'$" <<<"$(register_script example-repo https://github.com/example/repo box-node '' '' AABBCCDDEEFFGGHHIIJJKKLLMM123)")" 1
+eq "$(grep -c -- "--labels 'node-runner'$" <<<"$(register_script example-repo https://github.com/example/repo box-node '' '' AABBCCDDEEFFGGHHIIJJKKLLMM123 1)")" 1
+
+it "a registration gets its user anew, owns its directory alone, and configures the runner as that user"
+eq "$(grep -c '^fresh_user 2$' <<<"$script")" 1
+eq "$(grep -c '^chown -R 1002:1002 /opt/actions-runner/example-repo$' <<<"$script")" 1
+eq "$(grep -c '^chmod 700 /opt/actions-runner/example-repo$' <<<"$script")" 1
+eq "$(grep -c '^runuser -u runner2 -- ./config.sh ' <<<"$script")" 1
+ok bash -n <<<"$script"
 
 it "the setup script is valid bash, and so are the scripts it writes"
 NODE=([MIRROR]=http://mirrors.example.com/ubuntu/ [SECURITY_MIRROR]=http://security.example.com/ubuntu/ [PACKAGES]=ci [EXTRA_PACKAGES]='')
@@ -395,6 +402,62 @@ eq "$(grep -c '^Options=loop,discard,noatime$' <<<"$mount")" 1
 if command -v systemd-escape >/dev/null; then eq "$(systemd-escape --path --suffix=mount "$ROOTFS")" "$MOUNT_UNIT"; fi
 # (the service's unit, as write_unit writes it: it waits for the image to be mounted)
 eq "$(sed -n '/^write_unit() {/,/^}/p' "$here/../node-runner" | grep -c '^RequiresMountsFor=\$ROOTFS$')" 1
+
+# ---------------------------------------------------------------------------------------------------------------
+# A user per runner and one job at a time (ADR-0008)
+
+it "each runner has a user of its own: runner for the first, runnerN for the others"
+eq "$(runner_user 1)" runner
+eq "$(runner_user 2)" runner2
+eq "$(runner_user 42)" runner42
+
+it "a new registration takes the lowest number whose uid (1000 + N) no runner's directory has"
+eq "$(free_runner_number)" 1
+eq "$(free_runner_number 1001)" 2
+eq "$(free_runner_number 1001 1003)" 2
+eq "$(free_runner_number 1002 1003)" 1
+eq "$(free_runner_number 10012)" 1
+no free_runner_number $(seq 1001 1099)
+
+it "the start script is root in the container only with the setup that starts each runner as its own user"
+old=$(payload_args 4) new=$(payload_args $USERS_UPKEEP)
+eq "$old" "--user=runner --chdir=/home/runner --drop-capability=all"
+eq "$(grep -c -- '--user' <<<"$new")" 0
+# what systemd-nspawn 255 grants a payload (its default set, and CAP_NET_ADMIN with --private-network) is dropped,
+# but for the four the start script needs
+granted=(AUDIT_CONTROL AUDIT_WRITE CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID IPC_OWNER KILL LEASE
+  LINUX_IMMUTABLE MKNOD NET_ADMIN NET_BIND_SERVICE NET_BROADCAST NET_RAW SETFCAP SETGID SETPCAP SETUID SYS_ADMIN SYS_BOOT
+  SYS_CHROOT SYS_NICE SYS_PTRACE SYS_RESOURCE SYS_TTY_CONFIG)
+kept=''
+for c in "${granted[@]}"; do [[ ,${new#--drop-capability=}, == *",CAP_$c,"* ]] || kept+=" $c"; done
+eq "$kept" " KILL SETGID SETPCAP SETUID"
+# and those four are what check finds the start script has: KILL 5, SETGID 6, SETUID 7, SETPCAP 8
+eq "$(printf '%016x' $(((1 << 5) | (1 << 6) | (1 << 7) | (1 << 8))))" "$PAYLOAD_CAPS"
+eq "$(sed -n '/^write_unit() {/,/^}/p' "$here/../node-runner" | grep -c 'payload=$(payload_args "${NODE\[UPKEEP\]:-0}")')" 1
+
+it "the isolation probe is shell that tests the runner's user, and every other runner's directory and home"
+probe=$(apart_probe example-two runner2 1002 example-one runner example-3 runner3)
+ok bash -n <<<"$probe"
+eq "$(grep -c '^apart /opt/actions-runner/example-one runner\\ directory\\ of\\ example-one$' <<<"$probe")" 1
+eq "$(grep -c '^apart /home/runner3 home\\ of\\ runner3$' <<<"$probe")" 1
+eq "$(grep -c '= 1002 ]' <<<"$probe")" 1
+
+it "the isolation probe fails a user that sees others' processes, or another runner's directory that is not there"
+# (here, outside the container, this user sees root's processes, and there is no runner directory)
+out=$(apart_probe example-two me "$(id -u)" example-x nobody-x | bash 2>&1)
+eq "$?" 1
+eq "$(grep -c "^  ok    example-two runs as me (uid $(id -u))" <<<"$out")" 1
+eq "$(grep -c '^  FAIL  me sees processes of uids 0 ' <<<"$out")" 1
+eq "$(grep -c '^  FAIL  there is no runner directory of example-x to test' <<<"$out")" 1
+
+it "a job that waits for the node's other job says so in its log, and how long it waited"
+hook=$(job_started_hook)
+ok sh -n <<<"$hook"
+eq "$(grep -c 'node-runner: this node runs one job at a time' <<<"$hook")" 1
+eq "$(grep -c 'this job waited' <<<"$hook")" 1
+# the lock is the start script's, and the hook holds it until the job's worker, its parent, has exited
+eq "$(grep -c '9</run/node-runner/job.lock' <<<"$hook")" 1
+eq "$(grep -c ': >"$run/job.lock"' <<<"$(start_script)")" 1
 
 # ---------------------------------------------------------------------------------------------------------------
 # Reports to a monitor (ADR-0007)

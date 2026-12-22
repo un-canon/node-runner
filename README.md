@@ -1,9 +1,9 @@
 # node-runner
 
 A self-hosted [GitHub Actions](https://docs.github.com/actions) runner for an Ubuntu 24.04 machine you do not want to
-hand over. Jobs run in a container of their own, as an unprivileged user: they cannot become root, see none of the
-machine's files, and reach only the public internet, never the machine itself, its local network or cloud metadata
-addresses. The machine's owner decides how many CPUs and how much memory jobs get, and can change it at any time.
+hand over. Jobs run in a container of their own, as an unprivileged user (one for each repository the machine
+serves): they cannot become root, see none of the machine's files, and reach only the public internet, never the
+machine itself, its local network or cloud metadata addresses. The machine's owner decides how many CPUs and how much memory jobs get, and can change it at any time.
 
 It is one bash script. Read it before you run it as root: [`node-runner`](node-runner).
 
@@ -45,6 +45,7 @@ jobs:
 | --- | --- |
 | use the CPUs and memory the owner gave them (`nproc` shows the number) | become root (no sudo, no capabilities, setuid programs do not elevate) |
 | reach the public internet over IPv4, with DNS, as on GitHub's hosted runners | see the machine's files or other users' processes |
+| | read another repository's runner, checkouts or caches on the same machine |
 | keep tool caches in their home between jobs | reach the machine's own services (loopback or its addresses) |
 | build packages and installers | reach private, link-local (cloud metadata) or other reserved addresses |
 | | run Docker (use GitHub's hosted runners for `services:` and container jobs) |
@@ -63,7 +64,7 @@ sudo node-runner set --cancel        # call off a change that waits for a runnin
 sudo node-runner pause               # take no new jobs, also after a reboot (a running job finishes first)
 sudo node-runner resume
 sudo node-runner logs -f             # the runners' output
-sudo node-runner shell               # a shell inside the container, as jobs run
+sudo node-runner shell               # a shell inside the container, as jobs run (--runner KEY: as that runner's)
 sudo node-runner update              # install the latest release of node-runner, if it is newer
 sudo node-runner set --report URL    # report this node's faults to a monitor (off by default, see below)
 sudo node-runner uninstall           # remove the runner, the container and the service
@@ -188,12 +189,15 @@ Details: [ADR-0007](docs/adr/0007-reports-to-a-monitor.md).
 
 - One machine can serve several repositories: `sudo node-runner register --url https://github.com/OWNER/OTHER
   --name NAME --labels heavy,un-canon-node` asks for that repository's token and adds a runner for it in the same
-  container. Give it the name and labels of the first, so that it shows as the same machine. All the runners share
-  the node's CPUs and memory, one job per repository at a time: each job sees the whole limit in
-  `/sys/fs/cgroup/memory.max`, so jobs that size their workers from it can together go past it. The runners also
-  run as one user in the container, so a job of one repository could read another runner's GitHub credentials and
-  take that repository's jobs, with its secrets: register several repositories only when their jobs may act for
-  each other.
+  container. Give it the name and labels of the first, so that it shows as the same machine. Each runner has a user
+  of its own (`runner`, `runner2`, ...): a job cannot read another repository's runner, its GitHub credentials,
+  checkouts or caches, nor see its processes. The node runs one job at a time, so that each job has the whole limit
+  it sees in `nproc` and `/sys/fs/cgroup/memory.max`: a job that another repository's runner takes meanwhile waits in
+  its step "Set up runner", and its log says so ("this node runs one job at a time"); `status` shows which job
+  waits. What a job leaves in `/tmp`, `/var/tmp` or `/dev/shm` goes with it. Details:
+  [ADR-0008](docs/adr/0008-a-user-per-runner-and-one-job-at-a-time.md). A node set up before 0.7.0 gives its runners
+  their own users at `sudo node-runner upgrade` (each but the first starts with an empty home), and registers no
+  further repository until then.
 - GitHub adds the labels `self-hosted`, `Linux` and `X64` (or `ARM64`). node-runner adds `node-runner`, so that tools
   can tell its runners from others (runners registered before 0.3.0 get it when they register again); `--labels`
   adds yours. Labels added on GitHub's page stay on that registration only: a runner registered again gets just the
@@ -210,8 +214,9 @@ Details: [ADR-0007](docs/adr/0007-reports-to-a-monitor.md).
 
 `node-runner install` installs systemd-container, passt, nftables and debootstrap; builds an Ubuntu 24.04 tree in
 `/var/lib/node-runner`; and runs it as the systemd service `node-runner` with systemd-nspawn: a user namespace
-(the container's root is an unprivileged user on the machine), no init, the runners as an unprivileged user with
-every capability dropped, and a network namespace of its own. The host loads nftables rules into that namespace
+(the container's root is an unprivileged user on the machine), no init, a start script that keeps only the
+capabilities it needs to start each runner as its own unprivileged user with none (ADR-0008), and a network
+namespace of its own. The host loads nftables rules into that namespace
 before connecting it to the network with pasta, a userspace network stack, so nothing on the machine's own
 firewall or bridges changes and no port is opened. The CPU and memory limits are the service's `AllowedCPUs` and
 `MemoryMax`; the disk is an ext4 filesystem in a sparse file, mounted where the container's files are. Details and the reasons: [ADR-0002](docs/adr/0002-container-per-node.md).
@@ -234,7 +239,7 @@ mise run test:e2e  # a real install on THIS machine (root, Ubuntu 24.04): use a 
 
 CI runs all three; the end-to-end test installs node-runner on GitHub's Ubuntu 24.04 runners with a stand-in for the
 GitHub runner and checks an install that stops part way, isolation, limits, restarts, pause, a proxy, a second
-registration, upgrade, the disk, reports to a stand-in monitor with the faults they carry, updates from stand-in
+registration with its own user and one job at a time, upgrade (also of a node whose runners shared a user), the disk, reports to a stand-in monitor with the faults they carry, updates from stand-in
 releases and uninstall.
 
 Releases: bump `VERSION` in the script and merge. Once CI has passed on that commit of `main`, the `release`

@@ -10,11 +10,19 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION=0.6.0
+readonly VERSION=0.7.0
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
-readonly UPKEEP=4
+readonly UPKEEP=5
 # The first upkeep whose container stops taking jobs when asked (start_script: SIGUSR1, SIGUSR2)
 readonly DRAIN_UPKEEP=3
+# The first upkeep that runs each runner as its own user, from a start script that runs as root inside the user
+# namespace (ADR-0008). An older container's start script must never run as root: it would start the runners as root.
+readonly USERS_UPKEEP=5
+# Every capability systemd-nspawn (255) gives a container's root, CAP_NET_ADMIN with --private-network included, but
+# the four the start script keeps: CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL (ADR-0008). `check` makes sure.
+readonly PAYLOAD_DROP_CAPS=CAP_AUDIT_CONTROL,CAP_AUDIT_WRITE,CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_DAC_READ_SEARCH,CAP_FOWNER,CAP_FSETID,CAP_IPC_OWNER,CAP_LEASE,CAP_LINUX_IMMUTABLE,CAP_MKNOD,CAP_NET_ADMIN,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_RAW,CAP_SETFCAP,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_CHROOT,CAP_SYS_NICE,CAP_SYS_PTRACE,CAP_SYS_RESOURCE,CAP_SYS_TTY_CONFIG
+# Those four as /proc/PID/status shows them (bits 5 to 8)
+readonly PAYLOAD_CAPS=00000000000001e0
 
 readonly MACHINE=node-runner
 readonly UNIT=node-runner.service
@@ -688,6 +696,64 @@ WantedBy=timers.target
 UNIT
 }
 
+# A runner's user in the container (ADR-0008): runner (uid 1001) for number 1, runnerN (uid 1000 + N) for the others
+runner_user() { if (($1 == 1)); then printf 'runner\n'; else printf 'runner%d\n' "$1"; fi; }
+# The lowest number N (1 to 99) whose uid, 1000 + N, is not among the uids given (those of the runners' directories)
+free_runner_number() {
+  local n u used=" $* "
+  for ((n = 1; n <= 99; n++)); do
+    u=$((1000 + n))
+    [[ $used == *" $u "* ]] || {
+      printf '%d\n' "$n"
+      return 0
+    }
+  done
+  return 1
+}
+# systemd-nspawn's options for the container's payload, the start script, by the container's upkeep: since upkeep 5 it
+# runs as the container's root and keeps CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL, to start each runner as its
+# own user (ADR-0008); a container set up before has the start script that runs the runners as the runner user, and
+# must not get root: it would run them as root
+payload_args() {
+  if (($1 >= USERS_UPKEEP)); then
+    printf '%s\n' "--drop-capability=$PAYLOAD_DROP_CAPS"
+  else
+    printf '%s\n' "--user=$RUNNER_USER --chdir=/home/$RUNNER_USER --drop-capability=all"
+  fi
+}
+
+# What check_apart runs inside the container as runner KEY's user: apart_probe KEY USER UID [OTHER_KEY OTHER_USER]...
+# It fails unless the user is UID, has no capability and gains none, sees only its own processes, and finds every other
+# runner's directory and home there but cannot read them
+apart_probe() {
+  local key=$1 user=$2 uid=$3
+  shift 3
+  cat <<PROBE
+bad=0
+ok() { printf '  ok    %s\n' "\$1"; }
+no() { printf '  FAIL  %s\n' "\$1"; bad=1; }
+[ "\$(id -u)" = $uid ] && ok "$key runs as $user (uid $uid), a user of its own" || no "$key runs as \$(id -un), not $user"
+if grep -q '^CapEff:[[:space:]]*0*\$' /proc/self/status && grep -q '^CapBnd:[[:space:]]*0*\$' /proc/self/status &&
+  grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status; then
+  ok "$user has no capability and gains none"
+else
+  no "$user has capabilities: \$(grep '^Cap' /proc/self/status | tr '\n' ' ')"
+fi
+seen=\$(for p in /proc/[0-9]*; do stat -c %u "\$p" 2>/dev/null; done | sort -u | tr '\n' ' ')
+[ "\$seen" = "$uid " ] && ok "$user sees only its own processes" || no "$user sees processes of uids \$seen"
+apart() {
+  if [ ! -d "\$1" ]; then no "there is no \$2 to test (\$1)"
+  elif ls -A "\$1" >/dev/null 2>&1; then no "$user reads the \$2"
+  else ok "$user cannot read the \$2"; fi
+}
+PROBE
+  while (($# >= 2)); do
+    printf 'apart %s %q\n' "$RUNNERS_HOME/$1" "runner directory of $1" "/home/$2" "home of $2"
+    shift 2
+  done
+  printf 'exit $bad\n'
+}
+
 # ---------------------------------------------------------------------------------------------------------------
 # Configuration (/etc/node-runner/node.conf and one file per registration in /etc/node-runner/runners/). Plain
 # KEY=VALUE lines, read without evaluating them. Nothing secret is ever written here.
@@ -743,6 +809,20 @@ instances() {
     f=${f##*/}
     printf '%s\n' "${f%.conf}"
   done
+}
+# The uids of the runners' directories in the container (each runner's user, ADR-0008); the tree on disk is owned by
+# the container's own ids
+runner_uids() {
+  local d
+  mount_rootfs
+  for d in "$ROOTFS$RUNNERS_HOME"/*/; do stat -c %u "$d"; done
+}
+# Runner KEY's user and uid in the container: "NAME UID"
+runner_user_of() {
+  local uid
+  uid=$(stat -c %u "$ROOTFS$RUNNERS_HOME/$1" 2>/dev/null) || return 1
+  ((uid >= 1001 && uid <= 1099)) || return 1
+  printf '%s %s\n' "$(runner_user $((uid - 1000)))" "$uid"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1242,7 +1322,13 @@ cmd_apply_planned() {
 }
 
 write_unit() {
-  local cpus=${NODE[CPU_LIST]} mem=${NODE[MEMORY_GB]}
+  local cpus=${NODE[CPU_LIST]} mem=${NODE[MEMORY_GB]} payload payload_text
+  payload=$(payload_args "${NODE[UPKEEP]:-0}")
+  if ((${NODE[UPKEEP]:-0} >= USERS_UPKEEP)); then
+    payload_text="each as its own unprivileged user, from a start script that keeps four capabilities (ADR-0008)"
+  else
+    payload_text="as the unprivileged user $RUNNER_USER with no capabilities"
+  fi
   if [[ -f $IMAGE ]]; then
     mount_unit_text >"$MOUNT_UNIT_FILE"
     systemctl daemon-reload
@@ -1265,14 +1351,13 @@ After=network-online.target
 RequiresMountsFor=$ROOTFS
 
 [Service]
-# The container runs only the runners, as the unprivileged user $RUNNER_USER: no init, no capabilities, no new
-# privileges, a user namespace, and a network namespace of its own that the host connects (ExecStartPost)
+# The container runs only the runners, $payload_text: no init, no new privileges, a user
+# namespace, and a network namespace of its own that the host connects (ExecStartPost)
 Environment=SYSTEMD_NSPAWN_TMPFS_TMP=0
 ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --register=yes --machine=$MACHINE --directory=$ROOTFS \\
   --private-users=pick --private-users-ownership=auto --private-network --resolv-conf=off --timezone=off \\
   --link-journal=no --bind-ro=$STATE_DIR/resolv.conf:/etc/resolv.conf --as-pid2 --kill-signal=SIGRTMIN+3 \\
-  --user=$RUNNER_USER --chdir=/home/$RUNNER_USER --no-new-privileges=yes --drop-capability=all --console=pipe \\
-  $LIB/start
+  $payload --no-new-privileges=yes --console=pipe $LIB/start
 # egress rules first, then the network (pasta); the runners wait for it. Afterwards pasta goes and the namespace is
 # let go.
 ExecStartPost=$BIN _attach
@@ -1354,6 +1439,12 @@ cmd_attach() {
   fi
   nft_rules "$(own_addresses)" "$(allow_list)" | nsenter --target "$leader" --net nft -f - ||
     die "could not load the egress rules into the container's network namespace"
+  # a job sees only its own user's processes (ADR-0008); before the network, so before any runner starts. (In the
+  # container's PID namespace too: mount reads /proc/self.)
+  if ((${NODE[UPKEEP]:-0} >= USERS_UPKEEP)); then
+    nsenter --target "$leader" --mount --pid -- mount -o remount,hidepid=invisible /proc ||
+      die "could not hide the container's processes from other users (hidepid)"
+  fi
   mkdir -p "$RUN_DIR"
   # whatever the container's last start left (a pasta serving a namespace that is gone)
   detach_network
@@ -1463,9 +1554,35 @@ getent passwd $RUNNER_USER >/dev/null || useradd --uid $RUNNER_UID --gid $RUNNER
 for g in sudo adm admin wheel; do gpasswd -d $RUNNER_USER "\$g" >/dev/null 2>&1 || true; done
 grep -q '^127.0.1.1' /etc/hosts 2>/dev/null || printf '127.0.0.1 localhost\n127.0.1.1 $MACHINE\n::1 localhost ip6-localhost ip6-loopback\n' >> /etc/hosts
 mkdir -p $RUNNERS_HOME $LIB
-echo '--> start script and job hooks'
+chown root:root $RUNNERS_HOME
+chmod 755 $RUNNERS_HOME
+$(users_script)
+# Each runner as its own user (ADR-0008). Up to 0.6.0 all of them were $RUNNER_USER: the first keeps that user and its
+# home, every other one gets a user of its own, with an empty home.
+claimed=' '
+for d in $RUNNERS_HOME/*/; do
+  [ -d "\$d" ] || continue
+  uid=\$(stat -c %u "\$d")
+  if [ "\$uid" -ge 1001 ] && [ "\$uid" -le 1099 ] && getent passwd "\$uid" >/dev/null && [ "\${claimed#* \$uid }" = "\$claimed" ]; then
+    claimed="\$claimed\$uid "
+  else
+    n=1
+    while uid_in_use \$((1000 + n)) || [ "\${claimed#* \$((1000 + n)) }" != "\$claimed" ]; do n=\$((n + 1)); done
+    fresh_user \$n
+    uid=\$((1000 + n))
+    echo "--> \${d%/} now runs as \$(runner_user_name \$n), a user of its own"
+    chown -R "\$uid:\$uid" "\$d"
+    claimed="\$claimed\$uid "
+  fi
+  chmod 700 "\$d"
+  install -d -m 700 -o "\$uid" -g "\$uid" "\$(getent passwd "\$uid" | cut -d: -f6)"
+done
+echo '--> start script, runner supervisor and job hooks'
 cat > $LIB/start <<'START'
 $(start_script)
+START
+cat > $LIB/supervise <<'START'
+$(supervise_script)
 START
 cat > $LIB/job-started.sh <<'HOOK'
 $(job_started_hook)
@@ -1473,117 +1590,62 @@ HOOK
 cat > $LIB/job-completed.sh <<'HOOK'
 $(job_completed_hook)
 HOOK
-chmod 755 $LIB/start $LIB/job-started.sh $LIB/job-completed.sh
+chmod 755 $LIB/start $LIB/supervise $LIB/job-started.sh $LIB/job-completed.sh
 echo $UPKEEP > $LIB/upkeep
 echo '--> container set up (upkeep $UPKEEP)'
 SCRIPT
 }
 
-# The container's payload, run as the runner user: waits until the host has connected the network (the egress rules
-# are loaded before the route exists), then runs every registered runner, one job per start of its listener
-# (--once), and starts it again after each job. That way a runner asked to stop (SIGUSR1 from the host's node-runner:
-# pause, unregister, upgrade, ...) finishes its job and takes no other, however many wait in the queue; SIGUSR2 lets
-# it take jobs again. Stopping the container stops every runner at once: its listener cancels the running job and
-# reports it to GitHub. A runner that fails restarts the container; one that GitHub removed stays stopped.
+# The container's payload (ADR-0008), run as root inside the container's user namespace with four capabilities:
+# CAP_SETUID and CAP_SETGID, to start each runner as its own user; CAP_SETPCAP, to empty that process's bounding set;
+# CAP_KILL, to wake those processes. It waits until the host has connected the network (the egress rules are loaded
+# before the route exists), makes the lock jobs take turns with, and starts a supervisor (supervise_script) for every
+# runner, as the runner's user. The host's signals come here: SIGUSR1 asks every runner to stop without taking another
+# job (pause, unregister, upgrade, ...), SIGUSR2 lets them take jobs again, SIGTERM stops them at once (the listener
+# cancels a running job and reports it to GitHub). It passes them on as the node's state, in a file only root can
+# change, and wakes the supervisors with SIGURG, which a supervisor that is still starting ignores; each reads the
+# state once it is ready. It reads nothing a runner can write. A runner that fails restarts the container, once the
+# others have finished their jobs; one that GitHub removed stays stopped.
 start_script() {
   cat <<'EOF'
 #!/bin/bash
 set -u
 draining=0 stopping=0 failed=0
-# Per runner directory: the PID of its run.sh, whether a drain stopped it (it starts again on SIGUSR2), whether its
-# listener was told to stop, and while it drains: the job it is finishing (worker PID and log) or, once that job
-# ended, since when it has been idle
-declare -A pid_of=() dir_of=() held=() told=() job_pid=() job_log=() idle_since=() signalled=()
-
-# The PIDs of runner $2's processes named $1 (Runner.Listener or Runner.Worker), from bin/ or, after GitHub's runner
-# updated itself, bin.VERSION/
-procs() {
-  local p c
-  for p in /proc/[0-9]*; do
-    read -r c 2>/dev/null <"$p/comm" || continue
-    [ "$c" = "$1" ] || continue
-    case $(readlink "$p/exe" 2>/dev/null) in "$2"bin*/"$1") echo "${p#/proc/}" ;; esac
-  done
+# Per runner directory: the PID of its supervisor, and whether a drain stopped it (it starts again on SIGUSR2)
+declare -A sub_of=() dir_of=() held=()
+run=/run/node-runner
+# The node's state for the supervisors: jobs, drain or stop. Written whole and renamed, so a supervisor never reads
+# half of it.
+tell() {
+  local d
+  echo "$1" >"$run/state.new" && mv -f "$run/state.new" "$run/state"
+  for d in "${!sub_of[@]}"; do kill -URG "${sub_of[$d]}" 2>/dev/null; done
 }
-# The newest job log of runner $1: the runner's worker writes one for every job, named by its time
-newest_job_log() {
-  local f last=''
-  for f in "$1"_diag/Worker_*; do [ -e "$f" ] && last=$f; done
-  echo "$last"
-}
+# Runner $1 as its directory's owner: the runner's user, never root
 start() {
-  unset "told[$1]"
-  (cd "$1" && exec ./run.sh) &
-  pid_of[$1]=$!
+  local u
+  u=$(stat -c %U "$1" 2>/dev/null)
+  case $u in
+    runner | runner[2-9] | runner[1-9][0-9]) ;;
+    *)
+      echo "node-runner: $1 belongs to ${u:-nobody}, not to a runner's user; it is not started"
+      return 0
+      ;;
+  esac
+  setpriv --reuid="$u" --regid="$u" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- \
+    env HOME="/home/$u" USER="$u" LOGNAME="$u" SHELL=/bin/bash /usr/local/lib/node-runner/supervise "$1" &
+  sub_of[$1]=$!
   dir_of[$!]=$1
 }
-# SIGTERM to runner $1's listener, as GitHub's own service sends: it stops a running job (GitHub then shows the job
-# failed: "The runner has received a shutdown signal"), ends its session with GitHub and exits. run.sh passes no
-# signal on, and a background job ignores SIGINT.
-stop_runner() {
-  local p
-  told[$1]=1
-  for p in $(procs Runner.Listener "$1"); do
-    [ -n "${signalled[$p]-}" ] && continue
-    signalled[$p]=1
-    kill -TERM "$p" 2>/dev/null
-  done
-}
-stop_all() {
-  local d
-  for d in "${!pid_of[@]}"; do stop_runner "$d"; done
-}
-# A drain (SIGUSR1) stops every runner without letting it take another job. A runner without a job stops at once.
-# A runner with a job stops between the job's last step and the moment the job reports its result to GitHub, which
-# the job's worker does itself: it logs "Job result after all job steps finish" in between. Until the worker exits,
-# the listener tells GitHub it is busy, so GitHub hands it no other job, and a listener stopped after the last step
-# leaves the job's result as it is.
 begin_drain() {
-  local d w
   draining=1
-  for d in "${!pid_of[@]}"; do
-    [ -n "${told[$d]-}${job_pid[$d]-}${idle_since[$d]-}" ] && continue
-    w=$(procs Runner.Worker "$d")
-    if [ -n "$w" ]; then
-      job_pid[$d]=${w%%[[:space:]]*}
-      job_log[$d]=$(newest_job_log "$d")
-    else
-      stop_runner "$d"
-    fi
-  done
-}
-# Every 0.1 s while a runner drains. A job that ends without that line (it failed to start, or the line was missed)
-# leaves the runner able to take another job: it is given 5 s, so that a job it takes is stopped once it runs (GitHub
-# shows it failed, and it can be re-run) rather than while the runner fetches it, which GitHub reports only after
-# 10 minutes.
-drain_tick() {
-  local d
-  for d in "${!job_pid[@]}"; do
-    if [ -d "/proc/${job_pid[$d]}" ]; then
-      tail -c 65536 "${job_log[$d]}" 2>/dev/null | grep -q 'Job result after all job steps finish' || continue
-      unset "job_pid[$d]"
-      stop_runner "$d"
-    else
-      unset "job_pid[$d]"
-      idle_since[$d]=$SECONDS
-    fi
-  done
-  for d in "${!idle_since[@]}"; do
-    if [ "$(newest_job_log "$d")" != "${job_log[$d]}" ]; then
-      echo "node-runner: the runner in $d took another job as it stopped; that job is stopped too, re-run it on GitHub"
-    elif [ $((SECONDS - idle_since[$d])) -lt 5 ]; then
-      continue
-    fi
-    unset "idle_since[$d]"
-    stop_runner "$d"
-  done
+  tell drain
 }
 # SIGUSR2: the drain was called off
 resume() {
   local d
   draining=0
-  job_pid=()
-  idle_since=()
+  tell jobs
   for d in "${!held[@]}"; do
     unset "held[$d]"
     start "$d"
@@ -1591,31 +1653,194 @@ resume() {
 }
 trap begin_drain USR1
 trap '[ "$stopping" = 1 ] || resume' USR2
-trap 'stopping=1; draining=1; stop_all' TERM HUP INT
+trap 'stopping=1; draining=1; tell stop' TERM HUP INT
 
+# The service still starts the container as before upkeep 5, as the runner user: the upgrade that wrote this script
+# stopped before it wrote the service. Its runners wait for it (sudo node-runner upgrade, or the next update)
+if [ "$(id -u)" != 0 ]; then
+  echo "node-runner: the container's update did not finish; its runners start once it has (sudo node-runner upgrade)"
+  exit 0
+fi
+mkdir -p "$run"
+chmod 755 "$run"
+echo jobs >"$run/state"
+# the lock that lets one job run at a time on this node (job-started.sh); anyone may read it, which is all flock needs
+: >"$run/job.lock"
+chmod 644 "$run/state" "$run/job.lock"
 for i in $(seq 1 120); do
   [ "$stopping" = 1 ] && exit 0
   [ -n "$(ip route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ] && break
   if [ "$i" = 120 ]; then echo 'node-runner: no network after 120 s'; exit 1; fi
   sleep 1
 done
-# a fresh /tmp for each start of the container (it lives on disk, like on GitHub's runners)
-find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" -exec rm -rf {} + 2>/dev/null
-registered=0
 for d in /opt/actions-runner/*/; do
-  [ -f "$d.runner" ] || continue
-  registered=1
+  [ -d "$d" ] || continue
   # asked to stop while the network came up: hold it
   if [ "$draining" = 1 ]; then held[$d]=1; else start "$d"; fi
 done
-if [ "$registered" = 0 ]; then
+if [ "${#sub_of[@]}" = 0 ] && [ "${#held[@]}" = 0 ]; then
   echo 'node-runner: no runner is registered'
   exit 0
 fi
-tick='' told_at=$SECONDS
-while [ "${#pid_of[@]}" -gt 0 ]; do
+# (a supervisor says what happened to its runner; see supervise_script for what its status means)
+while [ "${#sub_of[@]}" -gt 0 ]; do
+  # (a signal ends the wait with `ended` unset: its trap has run)
+  wait -n -p ended
+  code=$?
+  [ -n "${ended-}" ] || continue
+  d=${dir_of[$ended]-}
+  [ -n "$d" ] || continue
+  unset "dir_of[$ended]" "sub_of[$d]"
+  if [ "$code" = 0 ] || [ "$stopping" = 1 ]; then
+    :
+  elif [ "$code" = 100 ]; then
+    if [ "$draining" = 1 ]; then
+      [ "$failed" != 0 ] || held[$d]=1
+    else
+      # the drain that stopped it was called off meanwhile
+      start "$d"
+    fi
+  else
+    echo "node-runner: the runner in $d exited with $code; restarting the container once the others have finished their jobs"
+    failed=$code
+    begin_drain
+  fi
+done
+if [ "$failed" != 0 ]; then exit "$failed"; fi
+if [ "$draining" = 1 ]; then echo 'node-runner: every runner has stopped'; else echo 'node-runner: no runner is left running'; fi
+exit 0
+EOF
+}
+
+# One runner, run by its own user, started by the start script: runs the runner's listener until the node's state
+# (/run/node-runner/state, read on SIGURG) asks it to stop. A drain stops a runner without a job at once, and a runner
+# with a job between the job's last step and the moment the job reports its result to GitHub, which the job's worker
+# does itself: it logs "Job result after all job steps finish" in between. Until the worker exits, the listener tells
+# GitHub it is busy, so GitHub hands it no other job, and a listener stopped after the last step leaves the job's
+# result as it is (ADR-0005). It exits with 0 once its runner has stopped for good (the node stops, or GitHub removed
+# the runner), 100 once a drain has stopped it, or the runner's own status when it failed.
+supervise_script() {
+  cat <<'EOF'
+#!/bin/bash
+set -u
+d=$1
+state=/run/node-runner/state
+draining=0 stopping=0
+# the PID of its run.sh; whether its listener was told to stop, and when; while it drains, the job it is finishing
+# (worker PID and log) or, once that job ended, since when it has been idle
+pid='' told=0 told_at=$SECONDS job_pid='' job_log='' idle_since='' tick=''
+declare -A signalled=()
+
+# The PIDs of this runner's processes named $1 (Runner.Listener or Runner.Worker), from bin/ or, after GitHub's runner
+# updated itself, bin.VERSION/
+procs() {
+  local p c
+  for p in /proc/[0-9]*; do
+    read -r c 2>/dev/null <"$p/comm" || continue
+    [ "$c" = "$1" ] || continue
+    case $(readlink "$p/exe" 2>/dev/null) in "$d"bin*/"$1") echo "${p#/proc/}" ;; esac
+  done
+}
+# The newest job log: the runner's worker writes one for every job, named by its time
+newest_job_log() {
+  local f last=''
+  for f in "$d"_diag/Worker_*; do [ -e "$f" ] && last=$f; done
+  echo "$last"
+}
+start() {
+  told=0
+  (cd "$d" && exec ./run.sh) &
+  pid=$!
+}
+# SIGTERM to the listener, as GitHub's own service sends: it stops a running job (GitHub then shows the job failed:
+# "The runner has received a shutdown signal"), ends its session with GitHub and exits. run.sh passes no signal on,
+# and a background job ignores SIGINT.
+stop_runner() {
+  local p
+  told=1
+  for p in $(procs Runner.Listener); do
+    [ -n "${signalled[$p]-}" ] && continue
+    signalled[$p]=1
+    kill -TERM "$p" 2>/dev/null
+  done
+}
+begin_drain() {
+  local w
+  draining=1
+  [ "$told" = 0 ] && [ -z "$job_pid$idle_since" ] || return 0
+  w=$(procs Runner.Worker)
+  if [ -n "$w" ]; then
+    job_pid=${w%%[[:space:]]*}
+    job_log=$(newest_job_log)
+  else
+    stop_runner
+  fi
+}
+# Every 0.1 s while the runner drains. A job that ends without that line (it failed to start, or the line was missed)
+# leaves the runner able to take another job: it is given 5 s, so that a job it takes is stopped once it runs (GitHub
+# shows it failed, and it can be re-run) rather than while the runner fetches it, which GitHub reports only after
+# 10 minutes.
+drain_tick() {
+  if [ -n "$job_pid" ]; then
+    if [ -d "/proc/$job_pid" ]; then
+      tail -c 65536 "$job_log" 2>/dev/null | grep -q 'Job result after all job steps finish' || return 0
+      job_pid=''
+      stop_runner
+    else
+      job_pid=''
+      idle_since=$SECONDS
+    fi
+  fi
+  [ -n "$idle_since" ] || return 0
+  if [ "$(newest_job_log)" != "$job_log" ]; then
+    echo "node-runner: the runner in $d took another job as it stopped; that job is stopped too, re-run it on GitHub"
+  elif [ $((SECONDS - idle_since)) -lt 5 ]; then
+    return 0
+  fi
+  idle_since=''
+  stop_runner
+}
+# The node's state, as the start script wrote it
+look() {
+  local s=jobs
+  read -r s 2>/dev/null <"$state"
+  case $s in
+    stop)
+      stopping=1
+      draining=1
+      [ -z "$pid" ] || stop_runner
+      ;;
+    drain) [ "$stopping" = 1 ] || [ "$draining" = 1 ] || begin_drain ;;
+    *)
+      # the drain was called off: a runner still at its job goes on taking jobs; one that stopped starts again
+      if [ "$stopping" = 0 ] && [ "$draining" = 1 ]; then
+        draining=0
+        job_pid=''
+        idle_since=''
+      fi
+      ;;
+  esac
+}
+finish() {
+  [ -z "$tick" ] || kill "$tick" 2>/dev/null
+  exit "$1"
+}
+trap look URG
+look
+[ "$stopping" = 0 ] || exit 0
+[ "$draining" = 0 ] || exit 100
+if [ ! -f "$d.runner" ]; then
+  echo "node-runner: the runner in $d is not registered"
+  exit 0
+fi
+# a fresh /tmp for each start of the runner (it lives on disk, like on GitHub's runners): its user's files go, and
+# what the last job's hooks left
+find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" -exec rm -rf {} + 2>/dev/null
+rm -f "${d}_history/waiting" "${d}_history/started" "${d}_history/cpu" "${d}_history/tmp-before"
+start
+while [ -n "$pid" ]; do
   if [ "$draining" = 1 ] && [ -z "$tick" ]; then
-    if [ "${#job_pid[@]}" -gt 0 ] || [ "${#idle_since[@]}" -gt 0 ]; then sleep 0.1 & else sleep 2 & fi
+    if [ -n "$job_pid$idle_since" ]; then sleep 0.1 & else sleep 2 & fi
     tick=$!
   fi
   # (a signal ends the wait with `ended` unset: its trap has run)
@@ -1625,54 +1850,79 @@ while [ "${#pid_of[@]}" -gt 0 ]; do
   if [ "$ended" = "$tick" ]; then
     tick=''
     if [ "$stopping" = 1 ]; then
-      stop_all
+      stop_runner
     elif [ "$draining" = 1 ]; then
       drain_tick
-      # a listener that was still starting when its runner was told to stop is up now
-      if [ $((SECONDS - told_at)) -ge 2 ]; then
+      # a listener that was still starting when it was told to stop is up now
+      if [ "$told" = 1 ] && [ $((SECONDS - told_at)) -ge 2 ]; then
         told_at=$SECONDS
-        for d in "${!told[@]}"; do [ -z "${pid_of[$d]-}" ] || stop_runner "$d"; done
+        stop_runner
       fi
     fi
     continue
   fi
-  d=${dir_of[$ended]-}
-  [ -n "$d" ] || continue
-  unset "dir_of[$ended]" "pid_of[$d]" "job_pid[$d]" "idle_since[$d]"
+  [ "$ended" = "$pid" ] || continue
+  pid=''
   if [ "$stopping" = 1 ]; then
     echo "node-runner: the runner in $d has stopped"
-  elif [ -n "${told[$d]-}" ] && [ "$draining" = 1 ]; then
-    [ "$failed" != 0 ] || held[$d]=1
+    finish 0
+  elif [ "$told" = 1 ] && [ "$draining" = 1 ]; then
     echo "node-runner: the runner in $d has stopped"
-  elif [ -n "${told[$d]-}" ] && [ "$code" = 0 ] && [ -f "$d.runner" ]; then
+    finish 100
+  elif [ "$told" = 1 ] && [ "$code" = 0 ] && [ -f "$d.runner" ]; then
     # the drain that stopped it was called off meanwhile
-    start "$d"
+    start
   elif [ "$code" != 0 ]; then
-    echo "node-runner: the runner in $d exited with $code; restarting the container once the others have finished their jobs"
-    failed=$code
-    begin_drain
+    # (100 would read as stopped by a drain)
+    [ "$code" != 100 ] || code=1
+    finish "$code"
   elif [ ! -f "$d.runner" ]; then
     echo "node-runner: the runner in $d is no longer registered"
+    finish 0
   else
     echo "node-runner: the runner in $d stopped (GitHub removed it, or it was told to stop)"
+    finish 0
   fi
 done
-[ -z "$tick" ] || kill "$tick" 2>/dev/null
-if [ "$failed" != 0 ]; then exit "$failed"; fi
-if [ "$draining" = 1 ]; then echo 'node-runner: every runner has stopped'; else echo 'node-runner: no runner is left running'; fi
-exit 0
+finish 0
 EOF
 }
 
-# Before each job: notes the container's CPU clock, for job-completed.sh. A hook that failed would fail the job, so
-# it never does.
+# Before each job. A node runs one job at a time (ADR-0008): while another job runs on it, the job waits here and says
+# so in its log; then the hook notes the container's CPU clock and what the runner's user has in the shared temporary
+# directories, for job-completed.sh. A hook that failed would fail the job, so it never does. The runner runs it with
+# bash -e, as a child of the job's worker.
 job_started_hook() {
   cat <<'EOF'
 #!/bin/sh
-# node-runner: notes the container's CPU clock before a job (see job-completed.sh); never fails the job
+# node-runner: one job at a time on this node, then the container's CPU clock before the job and what this user has
+# in the shared temporary directories (see job-completed.sh); never fails the job
+dir="${RUNNER_WORKSPACE%%/_work/*}/_history"
 {
-  dir="${RUNNER_WORKSPACE%%/_work/*}/_history"
-  mkdir -p "$dir" && sed -n 's/^usage_usec //p' /sys/fs/cgroup/cpu.stat > "$dir/cpu" && touch "$dir/started"
+  mkdir -p "$dir"
+  rm -f "$dir/tmp-before"
+  {
+    if ! flock -n 9; then
+      : >"$dir/waiting"
+      since=$(date +%s)
+      echo "node-runner: this node runs one job at a time, and another job is running on it; this job waits until that one has finished"
+      flock 9
+      rm -f "$dir/waiting"
+      waited=$(($(date +%s) - since))
+      echo "node-runner: the other job has finished; this job waited $((waited / 60)) min $((waited % 60)) s"
+    fi
+    # The lock stays held until this job's worker, the hook's parent, exits: after the job-completed hook, the runner's
+    # clean-up and its report. The process that holds it has no RUNNER_TRACKING_ID (the clean-up ends the job's
+    # processes by it) and no output (the runner would wait for that, then end it). It knows the worker by its PID and
+    # start time, and a worker that has exited but is not yet reaped (state Z) counts as gone.
+    start=$(sed 's/.*) //' "/proc/$PPID/stat" | cut -d' ' -f20)
+    env -u RUNNER_TRACKING_ID sh -c 'while s=$(sed "s/.*) //" "/proc/$1/stat" 2>/dev/null) && [ "${s%% *}" != Z ] && [ "$(echo "$s" | cut -d" " -f20)" = "$2" ]; do sleep 1 9<&-; done' \
+      sh "$PPID" "$start" </dev/null >/dev/null 2>&1 &
+  } 9</run/node-runner/job.lock
+  sed -n 's/^usage_usec //p' /sys/fs/cgroup/cpu.stat >"$dir/cpu" && touch "$dir/started"
+  # (by inode: the names are anyone's; the list is kept only when find saw all three)
+  find /tmp /var/tmp /dev/shm -xdev -mindepth 1 -maxdepth 1 -user "$(id -u)" -printf '%i\n' >"$dir/tmp-before.new" &&
+    mv -f "$dir/tmp-before.new" "$dir/tmp-before"
 } 2>/dev/null || true
 exit 0
 EOF
@@ -1683,10 +1933,20 @@ EOF
 job_completed_hook() {
   cat <<'EOF'
 #!/bin/sh
-# node-runner: records the finished job's CPU time and the installers it built, then deletes its checkout; the record
-# never fails the job
+# node-runner: deletes what the job made in the shared temporary directories, records the finished job's CPU time and
+# the installers it built, then deletes its checkout; none of it ever fails the job
 root="${RUNNER_WORKSPACE%%/_work/*}"
 dir="$root/_history"
+# What this runner's user made in the temporary directories all runners share during the job goes with the job,
+# before the node's next job (perhaps another repository's) can start (ADR-0008): whatever of theirs is there that was
+# not when the job started (job-started.sh listed it by inode). What the runner made before the job stays.
+tidy() {
+  [ -f "$dir/tmp-before" ] || return 0
+  set --
+  for i in $(cat "$dir/tmp-before"); do set -- "$@" ! -inum "$i"; done
+  find /tmp /var/tmp /dev/shm -xdev -mindepth 1 -maxdepth 1 -user "$(id -u)" "$@" -exec rm -rf {} +
+  rm -f "$dir/tmp-before"
+}
 packages() {
   [ -n "${GITHUB_WORKSPACE:-}" ] && [ -e "$dir/started" ] && cd "$GITHUB_WORKSPACE" || return 0
   find . \( -name node_modules -o -name .git \) -prune -o -type f -newer "$dir/started" \( \
@@ -1708,6 +1968,7 @@ record() {
     '{log: $log, at: $at, cpuMs: $cpu, packages: [inputs | split("\t") | {name: .[2], bytes: (.[1] | tonumber)}]}' >> "$dir/jobs.jsonl"
   rm -f "$dir/cpu" "$dir/started"
 }
+tidy 2>/dev/null || true
 record 2>/dev/null || true
 if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
   find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
@@ -1716,12 +1977,59 @@ exit 0
 EOF
 }
 
+# Shell functions for the container's scripts, run as root there: the runners' users (ADR-0008)
+users_script() {
+  cat <<'EOF'
+# runner for number 1, runnerN for the others (uid 1000 + N), as runner_user on the host
+runner_user_name() { if [ "$1" = 1 ]; then echo runner; else echo "runner$1"; fi; }
+# Whether a runner's directory belongs to uid $1
+uid_in_use() {
+  local o
+  for o in /opt/actions-runner/*/; do [ -d "$o" ] && [ "$(stat -c %u "$o")" = "$1" ] && return 0; done
+  return 1
+}
+# Removes the user with uid $1 with their home and their files in the shared temporary directories, unless a
+# runner's directory still belongs to them
+drop_user() {
+  local name='' home=''
+  if uid_in_use "$1"; then return 0; fi
+  name=$(getent passwd "$1" | cut -d: -f1) || name=''
+  if [ -n "$name" ]; then
+    home=$(getent passwd "$1" | cut -d: -f6) || home=''
+    echo "--> removing the user $name, with their home and files"
+    userdel "$name" 2>/dev/null || true
+    case $home in /home/?*) rm -rf "$home" ;; esac
+  fi
+  name=$(getent group "$1" | cut -d: -f1) || name=''
+  if [ -n "$name" ]; then groupdel "$name" 2>/dev/null || true; fi
+  find /tmp /var/tmp /var/crash -xdev -uid "$1" -prune -exec rm -rf {} + 2>/dev/null || true
+}
+# A user for runner number $1, with nothing left of anyone who had that name or uid before: no repository inherits
+# another's caches
+fresh_user() {
+  local name uid
+  name=$(runner_user_name "$1")
+  uid=$((1000 + $1))
+  if uid_in_use "$uid"; then
+    echo "uid $uid belongs to a runner already"
+    return 1
+  fi
+  drop_user "$uid"
+  if getent passwd "$name" >/dev/null; then drop_user "$(id -u "$name")"; fi
+  groupadd --gid "$uid" "$name"
+  useradd --uid "$uid" --gid "$uid" --create-home --shell /bin/bash "$name"
+  chmod 700 "/home/$name"
+}
+EOF
+}
+
 # Installs the pinned runner into a registration's directory (if it is not there yet) and registers it with GitHub.
 # The token reaches config.sh only through its environment (ACTIONS_RUNNER_INPUT_TOKEN): never on a command line,
 # never on disk.
 register_script() {
-  local inst=$1 url=$2 name=$3 labels=$4 group=$5 token=$6
-  local dir=$RUNNERS_HOME/$inst
+  local inst=$1 url=$2 name=$3 labels=$4 group=$5 token=$6 n=$7
+  local dir=$RUNNERS_HOME/$inst user uid=$((1000 + n))
+  user=$(runner_user "$n")
   local tarball_url=https://github.com/actions/runner/releases/download/v$RUNNER_VERSION/actions-runner-linux-$ARCH-$RUNNER_VERSION.tar.gz
   local proxy=${NODE[PROXY]-}
   cat <<SCRIPT
@@ -1737,10 +2045,14 @@ if [ ! -x ./config.sh ]; then
   rm runner.tgz
   ./bin/installdependencies.sh >/dev/null
 fi
-chown -R $RUNNER_USER:$RUNNER_USER $dir
+$(users_script)
+echo '--> user $user (uid $uid), its own'
+fresh_user $n
+chown -R $uid:$uid $dir
+chmod 700 $dir
 echo '--> registering $name with $url${labels:+ (labels: $labels)}'
 export ACTIONS_RUNNER_INPUT_TOKEN='$token'
-runuser -u $RUNNER_USER -- ./config.sh --unattended --url '$url' --name '$name' --work _work --replace --labels '$RUNNER_LABEL${labels:+,$labels}'$([[ -n $group ]] && printf " --runnergroup '%s'" "$group")
+runuser -u $user -- ./config.sh --unattended --url '$url' --name '$name' --work _work --replace --labels '$RUNNER_LABEL${labels:+,$labels}'$([[ -n $group ]] && printf " --runnergroup '%s'" "$group")
 unset ACTIONS_RUNNER_INPUT_TOKEN
 $(env_script "$dir")
 SCRIPT
@@ -1761,7 +2073,7 @@ $(if [[ -n $proxy ]]; then
     printf "  echo 'https_proxy=%s'\n  echo 'http_proxy=%s'\n  echo 'HTTPS_PROXY=%s'\n  echo 'HTTP_PROXY=%s'\n  echo 'no_proxy=localhost,127.0.0.1,::1'\n" "$proxy" "$proxy" "$proxy" "$proxy"
   fi)
 } >> $dir/.env
-chown $RUNNER_USER:$RUNNER_USER $dir/.env
+chown --reference=$dir $dir/.env
 SCRIPT
 }
 
@@ -2383,9 +2695,10 @@ Usage: sudo node-runner COMMAND [OPTIONS]
               or allow list) waits for it; so does anything with --after-job. The runner takes no new job meanwhile.
               set --cancel calls such a change off. set --report: reports to a monitor (below)
   status      what the node is doing, its limits and its runners
-  check       test the isolation from inside the container (no root, no host files, internet only)
+  check       test the isolation from inside the container (no root, no host files, internet only, each runner
+              on its own)
   logs        the runners' output (journalctl options pass through)
-  shell       a shell in the container as the runner user, as jobs run (shell -c 'nproc')
+  shell       a shell in the container as a runner's user, as its jobs run (shell [--runner KEY] -c 'nproc')
   pause       stop taking jobs, also after a reboot      resume   take jobs again
   update      install the latest release of node-runner if it is newer, then upgrade the container with it
   upgrade     update the container's packages and setup (run a newer node-runner to update it)
@@ -2611,8 +2924,10 @@ choose_registration() {
 
 # Registers with REG_* using the token; the container must be stopped
 do_register() {
-  local token=$1 regscript
-  regscript=$(register_script "$REG_INST" "$REG_URL" "$REG_NAME" "$REG_LABELS" "$REG_GROUP" "$token")
+  local token=$1 regscript n uids=()
+  mapfile -t uids < <(runner_uids)
+  n=$(free_runner_number "${uids[@]}") || die "this node has 99 runners already"
+  regscript=$(register_script "$REG_INST" "$REG_URL" "$REG_NAME" "$REG_LABELS" "$REG_GROUP" "$token" "$n")
   if [[ -n ${NODE_RUNNER_TEST_RUNNER_SHA256-} ]]; then
     regscript=${regscript//${RUNNER_SHA256[$ARCH]}/$NODE_RUNNER_TEST_RUNNER_SHA256}
   fi
@@ -2717,6 +3032,8 @@ cmd_register() {
   preflight
   load_node
   refuse_if_planned
+  # a container set up before upkeep 5 runs every runner as one user, and could not start one of its own
+  [[ ! -f $UNIT_FILE ]] || ((${NODE[UPKEEP]:-0} >= USERS_UPKEEP)) || die "the container's setup is older than this node-runner: run sudo node-runner upgrade first"
   choose_registration
   [[ ! -f $RUNNERS_DIR/$REG_INST.conf ]] || die "already registered with $REG_URL (as $REG_INST); to start over: sudo node-runner unregister $REG_INST"
   local token
@@ -2748,10 +3065,16 @@ cmd_unregister() {
     printf '%s\n' "set -eu
 cd $RUNNERS_HOME/$inst
 export ACTIONS_RUNNER_INPUT_TOKEN='$token'
-runuser -u $RUNNER_USER -- ./config.sh remove" | container_root || warn "GitHub did not accept the removal; delete the runner on GitHub instead"
+runuser -u \"\$(stat -c %U .)\" -- ./config.sh remove" | container_root || warn "GitHub did not accept the removal; delete the runner on GitHub instead"
     token=''
   fi
-  printf 'rm -rf %s/%s\n' "$RUNNERS_HOME" "$inst" | container_root
+  # its user goes with it, with every file of theirs; the first runner's user is made again, empty (ADR-0008)
+  {
+    printf 'set -eu\n'
+    users_script
+    printf '%s\n' "uid=\$(stat -c %u $RUNNERS_HOME/$inst)" "rm -rf $RUNNERS_HOME/$inst" \
+      'if [ "$uid" = 1001 ]; then fresh_user 1 || true; elif [ "$uid" -ge 1002 ] && [ "$uid" -le 1099 ]; then drop_user "$uid"; fi'
+  } | container_root
   rm -f "$RUNNERS_DIR/$inst.conf"
   say "Removed $inst."
   [[ -n ${OPT[token_stdin]-} ]] || say "The runner stays listed on GitHub as offline until a repository admin deletes it: $url/settings/actions/runners"
@@ -3040,30 +3363,67 @@ cmd_status() {
     fi
     say "  runner   ${BOLD}${CFG[NAME]}${RESET} for ${CFG[URL]} (labels: self-hosted${CFG[LABELS]:+, ${CFG[LABELS]//,/, }})"
     say "           $jobs jobs done here${cpu:+, $cpu CPU-hours}; registered ${CFG[REGISTERED]}"
+    # its user, and its job while the container runs: the job hooks mark a job that waits for the node's other job
+    # (one job at a time, ADR-0008) and one that runs
+    local who doing='' marks=$ROOTFS$RUNNERS_HOME/$inst/_history
+    who=$(runner_user_of "$inst" || true)
+    if [[ $plain == running* || $plain == online* ]]; then
+      if [[ -e $marks/waiting ]]; then
+        doing="; its job waits for the node's other job to finish"
+      elif [[ -e $marks/started ]]; then
+        doing="; running a job"
+      fi
+    fi
+    [[ -z $who ]] || say "           runs as ${who% *}$doing"
   done
   [[ ! -f $UNIT_FILE ]] || ((NODE[UPKEEP] >= UPKEEP)) || warn "the container's setup is older than this node-runner: run sudo node-runner upgrade"
 }
 
-# Runs a command in the running container as the runner user, with exactly what jobs have: the container's cgroup
-# (its CPUs and memory) and namespaces, no capabilities, no new privileges
-in_container() {
-  local leader cg
+# Runs a command in the running container as user $1 (uid $2), with exactly what that user's jobs have: the
+# container's cgroup (its CPUs and memory) and namespaces, no capabilities, no new privileges
+in_container_as() {
+  local user=$1 uid=$2 leader cg
+  shift 2
   leader=$(container_leader)
   [[ -n $leader ]] || die "the container is not running (sudo node-runner status)"
   cg=$(sed -n 's/^0:://p' "/proc/$leader/cgroup")
   (
     printf '%s\n' "$BASHPID" >"/sys/fs/cgroup$cg/cgroup.procs" || exit 3
-    exec nsenter --target "$leader" --all --wdns="/home/$RUNNER_USER" setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_UID" \
-      --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs env -i HOME="/home/$RUNNER_USER" USER="$RUNNER_USER" \
+    exec nsenter --target "$leader" --all --wdns="/home/$user" setpriv --reuid="$uid" --regid="$uid" \
+      --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs env -i HOME="/home/$user" USER="$user" \
       LANG=C.UTF-8 TERM="${TERM:-dumb}" PATH=/usr/local/bin:/usr/bin:/bin "$@"
   )
 }
+# The first runner's user and uid ("NAME UID"), or the runner user when no runner has one of its own
+first_runner_user() {
+  local inst
+  for inst in $(instances); do runner_user_of "$inst" && return 0; done
+  printf '%s %s\n' "$RUNNER_USER" "$RUNNER_UID"
+}
+in_container() {
+  local who
+  who=$(first_runner_user)
+  in_container_as "${who% *}" "${who#* }" "$@"
+}
 
-# A shell in the container as the runner user; arguments go to bash (node-runner shell -c 'nproc')
+# A shell in the container as the first runner's user, or with --runner KEY as that runner's, as its jobs run;
+# arguments go to bash (node-runner shell -c 'nproc')
 cmd_shell() {
   [[ $EUID -eq 0 ]] || die "run this as root: sudo node-runner shell"
   systemctl is-active --quiet "$UNIT" || die "the container is not running (sudo node-runner status)"
-  if (($#)); then in_container /bin/bash "$@"; else in_container /bin/bash -l; fi
+  local who
+  if [[ ${1-} == --runner ]]; then
+    [[ -n ${2-} && -f $RUNNERS_DIR/${2-}.conf ]] || die "shell --runner KEY, one of: $(instances | tr '\n' ' ')"
+    who=$(runner_user_of "$2") || die "$2 has no user of its own yet: run sudo node-runner upgrade"
+    shift 2
+  else
+    who=$(first_runner_user)
+  fi
+  if (($#)); then
+    in_container_as "${who% *}" "${who#* }" /bin/bash "$@"
+  else
+    in_container_as "${who% *}" "${who#* }" /bin/bash -l
+  fi
 }
 
 # Tests the isolation from inside the running container, as the runner user
@@ -3118,7 +3478,76 @@ PROBE
   printf '%s\n' "$probe" | in_container /bin/bash -s || rc=$?
   kill "$listener" 2>/dev/null || true
   wait "$listener" 2>/dev/null || true
+  if ((${NODE[UPKEEP]:-0} >= USERS_UPKEEP)); then
+    step "Checking that the runners are kept apart (ADR-0008)"
+    check_apart || rc=1
+  fi
   return "$rc"
+}
+
+# Each runner's user, inside the container: it is its own and has no capability; it can read no other runner's
+# directory or home and sees no other user's process. From this machine: the start script keeps four capabilities
+# and runs as the container's root, an unprivileged id here; nothing else in the container has a capability.
+check_apart() {
+  local keys=() users=() inst who i j bad=0
+  for inst in $(instances); do
+    who=$(runner_user_of "$inst") || {
+      printf '  FAIL  %s\n' "the runner for $inst has no user of its own (sudo node-runner upgrade)"
+      bad=1
+      continue
+    }
+    keys+=("$inst")
+    users+=("$who")
+  done
+  for i in "${!keys[@]}"; do
+    local others=()
+    for j in "${!keys[@]}"; do [[ $j == "$i" ]] || others+=("${keys[$j]}" "${users[$j]% *}"); done
+    apart_probe "${keys[$i]}" "${users[$i]% *}" "${users[$i]#* }" "${others[@]}" |
+      in_container_as "${users[$i]% *}" "${users[$i]#* }" /bin/bash -s || bad=1
+  done
+  local payload caps bnd nnp uid pid
+  payload=$(payload_pid || true)
+  if [[ -z $payload ]]; then
+    printf '  FAIL  %s\n' "the start script is not running"
+    return 1
+  fi
+  caps=$(sed -n 's/^CapEff:[[:space:]]*//p' "/proc/$payload/status")
+  bnd=$(sed -n 's/^CapBnd:[[:space:]]*//p' "/proc/$payload/status")
+  nnp=$(sed -n 's/^NoNewPrivs:[[:space:]]*//p' "/proc/$payload/status")
+  uid=$(stat -c %u "/proc/$payload")
+  if [[ $caps == "$PAYLOAD_CAPS" && $bnd == "$PAYLOAD_CAPS" && $nnp == 1 ]]; then
+    printf '  ok    %s\n' "the start script keeps CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL, and gains none"
+  else
+    printf '  FAIL  %s\n' "the start script's capabilities: effective $caps, bounding $bnd (want $PAYLOAD_CAPS); no new privileges: $nnp"
+    bad=1
+  fi
+  if ((uid >= 65536)); then
+    printf '  ok    %s\n' "the start script is root only in the container (uid $uid on this machine)"
+  else
+    printf '  FAIL  %s\n' "the start script runs as uid $uid on this machine"
+    bad=1
+  fi
+  # every process below the start script: the runners' supervisors and listeners, and their jobs
+  local procs=0 with=''
+  for pid in $(descendants "$payload"); do
+    procs=$((procs + 1))
+    [[ $(sed -n 's/^CapBnd:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null) =~ ^0*$ ]] || with+=" $pid"
+  done
+  if [[ -z $with ]]; then
+    printf '  ok    %s\n' "none of the $procs processes the start script runs has a capability"
+  else
+    printf '  FAIL  %s\n' "processes with capabilities in the container:$with"
+    bad=1
+  fi
+  return "$bad"
+}
+# The PIDs of every descendant of process $1
+descendants() {
+  local child
+  for child in $(cat "/proc/$1/task/"*/children 2>/dev/null); do
+    printf '%s\n' "$child"
+    descendants "$child"
+  done
 }
 
 cmd_uninstall() {

@@ -93,3 +93,11 @@ from the machine's own apt mirror, run by `node-runner.service` with systemd-nsp
 - Two quirks shape the design and are recorded in LESSONS.md: systemd 255's nspawn joins a network namespace given
   with `--network-namespace-path` only after creating the user namespace, which fails with `--private-users`; and
   pasta's defaults forward every port of the machine's loopback into the namespace.
+
+## Amendment (0.7.0): a user per runner
+
+The container's payload is no longer the runner user with every capability dropped. Since upkeep 5 it is a start
+script that runs as root inside the container's user namespace (still an unprivileged id range on the machine) with
+CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL and no new privileges, and starts each runner as a user of its own
+with no capability, an empty bounding set and no new privileges; the container's `/proc` hides other users'
+processes. Jobs still never get root or a capability. Reasons and details: [ADR-0008](0008-a-user-per-runner-and-one-job-at-a-time.md).
