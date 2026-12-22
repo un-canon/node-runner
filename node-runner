@@ -23,6 +23,8 @@ readonly CONF_DIR=/etc/node-runner
 readonly CONF=$CONF_DIR/node.conf
 readonly RUNNERS_DIR=$CONF_DIR/runners
 readonly RUN_DIR=/run/node-runner
+# The container's network namespace, bind-mounted here while the container runs (cmd_attach)
+readonly NETNS_FILE=$RUN_DIR/netns
 readonly BIN=/usr/local/sbin/node-runner
 # Inside the container: the start script and job hooks, the runner user, and where runners live
 readonly LIB=/usr/local/lib/node-runner
@@ -526,8 +528,10 @@ ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --register=yes --machine=$
   --link-journal=no --bind-ro=$STATE_DIR/resolv.conf:/etc/resolv.conf --as-pid2 --kill-signal=SIGRTMIN+3 \\
   --user=$RUNNER_USER --chdir=/home/$RUNNER_USER --no-new-privileges=yes --drop-capability=all --console=pipe \\
   $LIB/start
-# egress rules first, then the network (pasta); the runners wait for it
+# egress rules first, then the network (pasta); the runners wait for it. Afterwards pasta goes and the namespace is
+# let go.
 ExecStartPost=$BIN _attach
+ExecStopPost=-$BIN _detach
 Type=notify
 KillMode=mixed
 TimeoutStopSec=120
@@ -584,15 +588,17 @@ cmd_attach() {
   nft_rules "$(own_addresses)" "$(allow_list)" | nsenter --target "$leader" --net nft -f - ||
     die "could not load the egress rules into the container's network namespace"
   mkdir -p "$RUN_DIR"
-  # a pasta left from the container's last start (it serves a namespace that is gone)
-  old=$(cat "$RUN_DIR/pasta.pid" 2>/dev/null || true)
-  if [[ $old =~ ^[0-9]+$ && $(cat "/proc/$old/comm" 2>/dev/null) == pasta* ]]; then kill "$old" 2>/dev/null || true; fi
-  rm -f "$RUN_DIR/pasta.pid"
+  # whatever the container's last start left (a pasta serving a namespace that is gone)
+  detach_network
+  # pasta opens the namespace from a bind mount: /proc/PID/ns/net opens only for a process allowed to ptrace the
+  # container's init, and pasta gives up that right (CAP_SYS_PTRACE) before it opens the namespace
+  : >"$NETNS_FILE"
+  mount --bind "/proc/$leader/ns/net" "$NETNS_FILE" || die "could not pin the container's network namespace"
   # pasta joins the namespace as root, then drops its privileges and sandboxes itself. No port is forwarded into
   # the container (-t, -u) and none out of it to this machine's loopback (-T, -U), except a local proxy's port.
   # It stops with the service (it is in the service's cgroup), not by watching the namespace (--no-netns-quit).
   pasta --config-net --quiet --runas 0:0 --no-map-gw -t none -u none -T "$tcp_ns" -U none \
-    --dns-forward "$DNS_ADDR" --netns "/proc/$leader/ns/net" --no-netns-quit -P "$RUN_DIR/pasta.pid" ||
+    --dns-forward "$DNS_ADDR" --netns "$NETNS_FILE" --no-netns-quit -P "$RUN_DIR/pasta.pid" ||
     die "pasta could not connect the container to the network"
   apply_limits
   for ((i = 0; i < 30; i++)); do
@@ -603,6 +609,20 @@ cmd_attach() {
     sleep 0.2
   done
   die "the container has no route out after pasta started"
+}
+
+# Stops pasta and lets go of the container's network namespace: ExecStopPost, and before the container is connected
+# again
+detach_network() {
+  local old i
+  old=$(cat "$RUN_DIR/pasta.pid" 2>/dev/null || true)
+  if [[ $old =~ ^[0-9]+$ && $(cat "/proc/$old/comm" 2>/dev/null) == pasta* ]]; then kill "$old" 2>/dev/null || true; fi
+  rm -f "$RUN_DIR/pasta.pid"
+  for ((i = 0; i < 8; i++)); do
+    mountpoint -q "$NETNS_FILE" 2>/dev/null || break
+    umount "$NETNS_FILE" 2>/dev/null || umount --lazy "$NETNS_FILE" 2>/dev/null || break
+  done
+  rm -f "$NETNS_FILE" 2>/dev/null || true
 }
 
 # Endpoints jobs may reach although they are private: --allow entries and a proxy on the local network
@@ -1349,6 +1369,7 @@ cmd_uninstall() {
   fi
   wait_idle
   systemctl disable --now --quiet "$UNIT" 2>/dev/null || true
+  detach_network
   rm -f "$UNIT_FILE"
   rm -rf "/etc/systemd/system/$UNIT.d" "/etc/systemd/system.control/$UNIT.d" "/run/systemd/system.control/$UNIT.d"
   systemctl daemon-reload
@@ -1389,6 +1410,7 @@ main() {
     upgrade) cmd_upgrade ;;
     uninstall) cmd_uninstall ;;
     _attach) cmd_attach ;;
+    _detach) detach_network ;;
     version | --version) say "node-runner $VERSION" ;;
     help | -h | --help) usage ;;
     *) die "unknown command: $cmd (see node-runner --help)" ;;

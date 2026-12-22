@@ -33,7 +33,26 @@ port listening on the host's loopback into the namespace, and the other way roun
 **As root, pasta drops to `nobody` before it joins the namespace unless `--runas 0:0`.**
 - 2026-12-22: "Couldn't switch to pasta namespaces: Operation not permitted". Seen 1×.
 
+**pasta cannot open `/proc/PID/ns/net` of the container: bind-mount it to a file and pass that.** Opening a
+`/proc/PID/ns/*` link needs the right to ptrace PID; pasta drops CAP_SYS_PTRACE before it opens the namespace, and
+the container's init runs under another uid. `ip netns attach` works the same way.
+- 2026-12-22: the first real start on GitHub's runner failed with "Couldn't open network namespace /proc/…/ns/net:
+  Permission denied", although `nsenter` (still holding every capability) had just loaded the rules there; the
+  local tests had used an `ip netns` file. Reproduced locally, then fixed with a bind mount at
+  `/run/node-runner/netns` that `ExecStopPost` removes. Seen 1×.
+
+**Run the end-to-end test before calling the installer done.** Each of the first three CI runs found a bug no unit
+test could (an apt mirror list, a shadowed variable, the namespace above).
+- 2026-12-22. Seen 1×.
+
 ## Bash
+
+**A function that fills its caller's variable by name (`printf -v "$1"`) must not have a local of a name callers
+use: the value lands in the local.** Prefix such locals with `__`.
+- 2026-12-22: `read_token token …` declared `local token`, so install's `token` stayed unset ("token: unbound
+  variable" after registration was reached); `ask answer …` had the same bug, so typing "yes" never confirmed
+  uninstall. Unit tests now call both from a caller with those names. Seen 1×.
+
 
 **Never source `/etc/os-release` in this script: its `VERSION` collides with ours, which is read-only.** Read single
 fields with `os_release KEY`.
