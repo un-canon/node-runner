@@ -543,8 +543,11 @@ Slice=machine.slice
 Delegate=yes
 DelegateSubgroup=supervisor
 TasksMax=16384
+# devices: the pseudo devices, terminals, and the tun device pasta opens in ExecStartPost (as systemd's own
+# systemd-nspawn@.service allows; creating a device needs privileges no job has)
 DevicePolicy=closed
 DeviceAllow=char-pts rw
+DeviceAllow=/dev/net/tun rw
 # Limits chosen by the machine's owner: jobs see these CPUs (nproc) and this much memory
 AllowedCPUs=$cpus
 MemoryMax=${mem}G

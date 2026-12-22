@@ -41,8 +41,13 @@ the container's init runs under another uid. `ip netns attach` works the same wa
   local tests had used an `ip netns` file. Reproduced locally, then fixed with a bind mount at
   `/run/node-runner/netns` that `ExecStopPost` removes. Seen 1×.
 
-**Run the end-to-end test before calling the installer done.** Each of the first three CI runs found a bug no unit
-test could (an apt mirror list, a shadowed variable, the namespace above).
+**The unit's device policy also binds `ExecStartPost` and what it starts: allow `/dev/net/tun` for pasta.**
+`DevicePolicy=closed` is enforced on the whole unit's cgroup, control processes included.
+- 2026-12-22: the fourth CI run: "Failed to set up tap device in namespace" (the local test had no device policy).
+  systemd's own `systemd-nspawn@.service` has `DeviceAllow=/dev/net/tun rwm`. Seen 1×.
+
+**Run the end-to-end test before calling the installer done.** Each of the first four CI runs found a bug no unit
+test could (an apt mirror list, a shadowed variable, the namespace and the device policy above).
 - 2026-12-22. Seen 1×.
 
 ## Bash
