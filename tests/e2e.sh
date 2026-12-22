@@ -3,16 +3,20 @@
 #
 # It installs node-runner for real (container, network, limits, service) with a stand-in for the GitHub runner
 # (tests/fake-runner), after an install that stops part way, then checks the isolation, the limits and live changes to
-# them, the job hooks, restarts, pause and resume, the proxy, a second registration, upgrade, updates from stand-in
-# releases (tests make them from this script), and that uninstall leaves nothing behind.
+# them, the job hooks, restarts, pause and resume, the proxy, a second registration, upgrade, the container's disk,
+# updates from stand-in releases (tests make them from this script), and that uninstall leaves nothing behind.
 #
-# Usage: sudo tests/e2e.sh [base|ci]     (the container's package set; ci is what a real install gets)
+# Usage: sudo tests/e2e.sh [base|ci]     (the container's package set; ci is what a real install gets. With ci the
+#                                          install caps the container's disk; with base it has no cap until set --disk)
 set -uo pipefail
 packages=${1:-base}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 script=$here/../node-runner
 nr=/usr/local/sbin/node-runner
-runners=/var/lib/node-runner/rootfs/opt/actions-runner
+rootfs=/var/lib/node-runner/rootfs
+runners=$rootfs/opt/actions-runner
+image=/var/lib/node-runner/rootfs.img
+mount_unit='var-lib-node\x2drunner-rootfs.mount'
 [[ $EUID -eq 0 ]] || {
   echo "run as root: sudo $0" >&2
   exit 1
@@ -26,12 +30,23 @@ if [[ -w $userns ]]; then
   echo 1 >"$userns"
 fi
 
+# The disk checks give the container disks of 8 to 10 GB while node-runner keeps 10 GB of this machine's disk free
+free=$(df -BG --output=avail /var/lib | tail -n 1 | tr -dc 0-9)
+echo "free on this machine's disk: $free GB"
+((free >= 24)) || {
+  echo "this test needs 24 GB free in /var/lib; free some space first" >&2
+  exit 1
+}
+
 step() { printf '\n\033[1m### %s\033[0m\n' "$*"; }
 diagnostics() {
   systemctl status node-runner --no-pager -l 2>&1 | head -n 30
   journalctl -u node-runner --no-pager -n 120 -o short-precise 2>&1
   systemctl status node-runner-planned --no-pager -l 2>&1 | head -n 20
   journalctl -u node-runner-planned --no-pager -n 40 -o short-precise 2>&1
+  systemctl status "$mount_unit" --no-pager -l 2>&1 | head -n 12
+  df -h /var/lib "$rootfs" 2>&1
+  ls -lsh /var/lib/node-runner 2>&1
   local d
   for d in "$runners"/*/; do
     [[ -d $d ]] || continue
@@ -113,6 +128,11 @@ gone() {
     }
   done
 }
+# The container's size in a job: GB, as df rounds them up
+disk_in_job() { in_job 'df -BG --output=size / | tail -n 1 | tr -dc 0-9'; }
+# MB of this machine's disk that the container's image takes; true when that is less than $1
+allocated() { du -BM "$image" | cut -f1 | tr -dc 0-9; }
+allocated_below() { (($(allocated) < $1)); }
 # true when the text $1 is in no file under the paths that exist (grep must run and find nothing). The container's
 # network namespace, bind-mounted at /run/node-runner/netns, is not a file that can be read.
 nowhere() {
@@ -167,9 +187,12 @@ expect "it says how to go on" grep -q 'run the install command again' "$work/hup
 wait_for 10 "debootstrap and its downloads ended with it" not pgrep -f '127.0.0.1:8099/ubuntu'
 
 step "install with the stand-in runner (packages: $packages)"
+disk=8
+[[ $packages == base ]] && disk=none
 heard=$(listening)
 printf '%s\n' "$token1" | bash "$script" install --url https://github.com/example/one --labels heavy,big --cpus 2 \
-  --memory 3 --packages "$packages" --runner-tarball "$work/runner.tgz" --token-stdin --yes 2>&1 | tee "$work/install.log"
+  --memory 3 --disk "$disk" --packages "$packages" --runner-tarball "$work/runner.tgz" --token-stdin --yes 2>&1 |
+  tee "$work/install.log"
 expect "install succeeds" eq "${PIPESTATUS[1]}" 0
 expect "install picked up where the stopped one ended" grep -q 'picks up where it stopped' "$work/install.log"
 expect "install reports the runner waiting for jobs" grep -q 'waiting for jobs' "$work/install.log"
@@ -434,6 +457,76 @@ expect "set --after-job without a running job succeeds" test "$?" -eq 0
 expect "it makes the change at once" eq "$(in_job 'cat /sys/fs/cgroup/memory.max')" $((3 * 1024 * 1024 * 1024))
 expect "and says so" grep -q 'No job is running, so the change is made now' "$work/now.log"
 
+step "the container's disk"
+if [[ $disk == none ]]; then
+  expect "status says the disk has no cap" bash -c "'$nr' status | grep -q 'disk     .*, no cap'"
+  expect "the container's files are a directory" not mountpoint -q "$rootfs"
+  before=$(invocation) heard=$(listening)
+  "$nr" set --disk 8 >"$work/disk.log" 2>&1
+  code=$?
+  cat "$work/disk.log"
+  expect "set --disk 8 succeeds" eq "$code" 0
+  expect "it moved the files into a disk of their own" grep -q "Moving the container's files" "$work/disk.log"
+  expect "the container stopped for it" test "$(invocation)" != "$before"
+  wait_for 90 "the runner listens again" listening_since "$heard" 1
+  expect "nothing is left of the directory" gone /var/lib/node-runner/rootfs.directory
+  expect "the history moved with it" test "$(wc -l <"$history")" -ge 2
+else
+  expect "install made the disk" grep -q 'on a disk of 8 GB' "$work/install.log"
+fi
+expect "the container's files are on their disk" mountpoint -q "$rootfs"
+expect "jobs see an 8 GB disk" eq "$(disk_in_job)" 8
+expect "status shows the disk" bash -c "'$nr' status | grep -q 'disk     [0-9]* GB used of 8 GB'"
+used_mb=$(df -BM --output=used "$rootfs" | tail -n 1 | tr -dc 0-9)
+expect "the image takes what the container holds ($used_mb MB) and little more: $(allocated) MB" allocated_below $((used_mb + 600))
+expect "node-runner check passes" "$nr" check
+in_job 'fallocate -l 20G /var/tmp/big 2>&1; rm -f /var/tmp/big' >"$work/fill.log"
+cat "$work/fill.log"
+expect "a job cannot take more than the disk" grep -q 'No space left on device' "$work/fill.log"
+held=$(allocated)
+expect "a job writes 1 GB" in_job 'head -c 1G /dev/zero >/var/tmp/one && sync'
+wait_for 30 "the image grew by it ($held MB before)" not allocated_below $((held + 900))
+expect "the job deletes it" in_job 'rm /var/tmp/one && sync'
+wait_for 30 "this machine's disk gets the space back" allocated_below $((held + 200))
+
+before=$(invocation)
+expect "set --disk 10 succeeds" "$nr" set --disk 10
+expect "the container was not restarted" eq "$(invocation)" "$before"
+expect "jobs see a 10 GB disk at once" eq "$(disk_in_job)" 10
+"$nr" set --disk 100000 >"$work/too-big.log" 2>&1
+expect "a disk larger than this machine's is refused" test "$?" -ne 0
+expect "it says how large it can be" grep -q 'at most [0-9]* GB, as 10 GB stay free' "$work/too-big.log"
+"$nr" set --disk none >"$work/none.log" 2>&1
+expect "taking the cap away is refused" test "$?" -ne 0
+
+# the container is stopped and its disk unmounted, as after a reboot
+systemctl stop node-runner
+systemctl stop "$mount_unit"
+expect "the disk is unmounted" not mountpoint -q "$rootfs"
+heard=$(listening)
+expect "the service starts" systemctl start node-runner
+expect "its disk was mounted for it" mountpoint -q "$rootfs"
+wait_for 90 "the runner listens again" listening_since "$heard" 1
+
+step "a smaller disk waits for the running job"
+done_before=$(said 'fake runner: job done') failed_before=$(said 'fake runner: job failed')
+echo 8 >"$runners/example-one/job"
+wait_for 20 "a job is running" running_job
+"$nr" set --disk 9 >"$work/shrink.log" 2>&1
+code=$?
+cat "$work/shrink.log"
+expect "set --disk 9 succeeds" eq "$code" 0
+expect "it says why the change waits for the job" grep -q 'the container stops while its disk changes' "$work/shrink.log"
+expect "status shows the planned change" bash -c "'$nr' status | grep -q 'planned  disk 10 GB to 9 GB'"
+expect "the job still sees 10 GB" eq "$(disk_in_job)" 10
+heard=$(listening)
+wait_for 120 "the change was made once the job had finished" gone /etc/node-runner/planned.conf
+expect "the job ended as a success" test "$(said 'fake runner: job done')" -ge $((done_before + 1))
+expect "no job failed" eq "$(said 'fake runner: job failed')" "$failed_before"
+wait_for 90 "the runner listens again" listening_since "$heard" 1
+expect "jobs see a 9 GB disk" eq "$(disk_in_job)" 9
+expect "node-runner check passes" "$nr" check
+
 step "one command changes the node at a time"
 flock /run/node-runner.lock sleep 6 &
 locker=$!
@@ -501,10 +594,12 @@ step "uninstall"
 expect "uninstall succeeds" "$nr" uninstall --yes
 expect "the service is gone" not systemctl cat node-runner.service
 expect "the update timer is gone" not systemctl cat node-runner-update.timer
+expect "the container's disk is unmounted" not mountpoint -q "$rootfs"
+expect "its mount is gone" not systemctl is-active --quiet "$mount_unit"
 expect "no files are left" gone /var/lib/node-runner /etc/node-runner /usr/local/sbin/node-runner /usr/local/sbin/node-runner.previous \
   /usr/local/lib/node-runner /run/node-runner /etc/systemd/system/node-runner.service /etc/systemd/system/node-runner-update.service \
   /etc/systemd/system/node-runner-update.timer /etc/systemd/system/node-runner-update.service.d \
-  /etc/systemd/system/node-runner-planned.service
+  /etc/systemd/system/node-runner-planned.service "/etc/systemd/system/$mount_unit"
 expect "no pasta is left" eq "$(pasta_count)" 0
 expect "the machine is gone" not machinectl show node-runner
 

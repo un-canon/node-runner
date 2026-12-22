@@ -311,6 +311,57 @@ eq "$(grep -c "^Before=$UNIT$" <<<"$service")" 1
 eq "$(grep -c '^TimeoutStartSec=infinity$' <<<"$service")" 1
 eq "$(grep -c '^WantedBy=multi-user.target$' <<<"$service")" 1
 
+it "a disk size is a whole number of GB, with or without G or GB"
+eq "$(parse_gb 150)" 150
+eq "$(parse_gb 150G)" 150
+eq "$(parse_gb 150gb)" 150
+no parse_gb 0
+no parse_gb 1.5
+no parse_gb -3
+no parse_gb ''
+no parse_gb none
+
+it "a new install's disk is 150 GB, or less where the machine's disk cannot give that and keep 10 GB free"
+eq "$(default_disk_gb 900)" 150
+eq "$(default_disk_gb 160)" 150
+eq "$(default_disk_gb 140)" 130
+eq "$(default_disk_gb 15)" 5
+
+it "a planned change of the disk says so"
+printf 'CPUS=8\nCPU_LIST=0-7\nMEMORY_GB=14\nDISK_GB=150\nPROXY=\nALLOW=\n' >"$tmp/now.conf"
+printf 'CPUS=8\nCPU_LIST=0-7\nMEMORY_GB=14\nDISK_GB=100\nPROXY=\nALLOW=\n' >"$tmp/planned.conf"
+eq "$(planned_text "$tmp/now.conf" "$tmp/planned.conf")" 'disk 150 GB to 100 GB'
+printf 'CPUS=8\nCPU_LIST=0-7\nMEMORY_GB=14\nPROXY=\nALLOW=\n' >"$tmp/now.conf"
+eq "$(planned_text "$tmp/now.conf" "$tmp/planned.conf")" 'disk no cap to 100 GB'
+printf 'CPUS=8\nCPU_LIST=0-7\nMEMORY_GB=14\nDISK_GB=none\nPROXY=\nALLOW=\n' >"$tmp/planned.conf"
+eq "$(planned_text "$tmp/now.conf" "$tmp/planned.conf")" ''
+
+it "a first cap and a smaller one stop the container; a larger one does not, nor does keeping none"
+NODE=([DISK_GB]=100)
+ok disk_needs_stop ''
+ok disk_needs_stop none
+ok disk_needs_stop 150
+no disk_needs_stop 80
+NODE=([DISK_GB]=none)
+no disk_needs_stop ''
+NODE[DISK_GB]=''
+no disk_needs_stop ''
+
+it "the disk changes the limits a change touches"
+NODE=([CPUS]=8 [CORES]='' [CPU_LIST]=0-7 [MEMORY_GB]=14 [DISK_GB]=150 [PROXY]='' [ALLOW]='')
+saved=([CPUS]=8 [CORES]='' [CPU_LIST]=0-7 [MEMORY_GB]=14 [DISK_GB]=100 [PROXY]='' [ALLOW]='')
+eq "$(changed_limits saved)" 'DISK_GB'
+
+it "the capped disk is the image, mounted where the container's files are, giving freed blocks back"
+mount=$(mount_unit_text)
+eq "$(grep -c "^What=$IMAGE$" <<<"$mount")" 1
+eq "$(grep -c "^Where=$ROOTFS$" <<<"$mount")" 1
+eq "$(grep -c '^Type=ext4$' <<<"$mount")" 1
+eq "$(grep -c '^Options=loop,discard,noatime$' <<<"$mount")" 1
+if command -v systemd-escape >/dev/null; then eq "$(systemd-escape --path --suffix=mount "$ROOTFS")" "$MOUNT_UNIT"; fi
+# (the service's unit, as write_unit writes it: it waits for the image to be mounted)
+eq "$(sed -n '/^write_unit() {/,/^}/p' "$here/../node-runner" | grep -c '^RequiresMountsFor=\$ROOTFS$')" 1
+
 rm -rf "$tmp"
 printf '%s passed, %s failed\n' "$passed" "$failed"
 ((failed == 0))

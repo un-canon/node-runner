@@ -58,6 +58,7 @@ only on a machine without an IPv4 route, such as one behind NAT64.
 sudo node-runner status              # what it is doing, its limits, its runners and the jobs done
 sudo node-runner set --cpus 6        # change the limits; more applies at once, to running jobs too
 sudo node-runner set --memory 12     # less memory waits for a running job to finish (see below)
+sudo node-runner set --disk 200      # a larger disk applies at once; a smaller one waits for a running job
 sudo node-runner set --cancel        # call off a change that waits for a running job
 sudo node-runner pause               # take no new jobs, also after a reboot (a running job finishes first)
 sudo node-runner resume
@@ -72,9 +73,16 @@ highest-numbered core, so jobs and your own programs share as few cores as possi
 `--cpus 8` is 4 whole cores. `--cores N` gives N whole cores with all their threads, and `--cpu-list 8-15,24-31`
 names the CPUs exactly. **Memory** is a hard limit for everything jobs run, without swap.
 
+**Disk.** The container has a disk of its own: 150 GB by default, or less where your disk cannot give that while
+10 GB stay free (`--disk GB` chooses; `--disk none` installs without a cap). It is a sparse file, so it takes only
+what the container holds, and space that jobs free goes back to your disk. A job that fills it gets "No space left on
+device", and your disk keeps the rest. `status` shows how much is used. Nodes installed before 0.4.0 have no cap
+until `set --disk GB` moves their files into a disk of their own (the runner stops while they are copied, after a
+running job). Details: [ADR-0006](docs/adr/0006-disk-cap.md).
+
 **Changes during a job.** Changes apply to the running container, without a restart, except those that would cut a
-running job short: less memory (the job may already use more than the new limit, and would be killed) and a new
-proxy or allow list (the container restarts). Those wait for the running job: `set` returns at once, the runner
+running job short: less memory (the job may already use more than the new limit, and would be killed), a new
+proxy or allow list (the container restarts), and a smaller disk or a first cap (the container stops). Those wait for the running job: `set` returns at once, the runner
 takes no new job, and once the job has finished the change is made and the runner takes jobs again. `--after-job`
 makes any change wait like this, for example fewer CPUs. `status` shows a change that waits; `set --cancel` calls it
 off, and the runner takes jobs again. `--now` makes a change at once all the same. A change that waits when the
@@ -140,11 +148,12 @@ sudo node-runner.previous upgrade
 every capability dropped, and a network namespace of its own. The host loads nftables rules into that namespace
 before connecting it to the network with pasta, a userspace network stack, so nothing on the machine's own
 firewall or bridges changes and no port is opened. The CPU and memory limits are the service's `AllowedCPUs` and
-`MemoryMax`. Details and the reasons: [ADR-0002](docs/adr/0002-container-per-node.md).
+`MemoryMax`; the disk is an ext4 filesystem in a sparse file, mounted where the container's files are. Details and the reasons: [ADR-0002](docs/adr/0002-container-per-node.md).
 
 Files on the machine: `/usr/local/sbin/node-runner` (and `node-runner.previous` after an update),
-`/etc/node-runner/` (settings, nothing secret), `/var/lib/node-runner/` (the container, its caches and job history),
-`/etc/systemd/system/node-runner.service`, with automatic updates `node-runner-update.timer` and
+`/etc/node-runner/` (settings, nothing secret), `/var/lib/node-runner/` (the container's disk `rootfs.img`, mounted on
+`rootfs`, with its caches and job history), `/etc/systemd/system/node-runner.service` and the disk's mount unit
+`var-lib-node\x2drunner-rootfs.mount`, with automatic updates `node-runner-update.timer` and
 `node-runner-update.service` beside it, and while a change waits for a running job `node-runner-planned.service` and
 `/etc/node-runner/planned.conf`. How stopping and waiting changes work: [ADR-0005](docs/adr/0005-stop-without-cutting-a-job-short.md).
 

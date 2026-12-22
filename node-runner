@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION=0.3.0
+readonly VERSION=0.4.0
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
 readonly UPKEEP=3
 # The first upkeep whose container stops taking jobs when asked (start_script: SIGUSR1, SIGUSR2)
@@ -21,6 +21,15 @@ readonly UNIT=node-runner.service
 readonly UNIT_FILE=/etc/systemd/system/$UNIT
 readonly STATE_DIR=/var/lib/node-runner
 readonly ROOTFS=$STATE_DIR/rootfs
+# A capped disk (--disk GB, ADR-0006): the container's files live in an ext4 filesystem in this sparse file, which
+# MOUNT_UNIT (`systemd-escape --path --suffix=mount $ROOTFS`) mounts on ROOTFS; its size is the cap
+readonly IMAGE=$STATE_DIR/rootfs.img
+readonly MOUNT_UNIT='var-lib-node\x2drunner-rootfs.mount'
+readonly MOUNT_UNIT_FILE=/etc/systemd/system/$MOUNT_UNIT
+# The cap a new install gets, the smallest cap, and what stays free on the machine's disk however large the cap
+readonly DISK_DEFAULT_GB=150
+readonly DISK_MIN_GB=8
+readonly DISK_RESERVE_GB=10
 readonly CONF_DIR=/etc/node-runner
 readonly CONF=$CONF_DIR/node.conf
 readonly RUNNERS_DIR=$CONF_DIR/runners
@@ -306,6 +315,31 @@ mirror_url() {
 # Gigabytes as bytes
 gb_bytes() { printf '%s\n' $(($1 * 1024 * 1024 * 1024)); }
 
+# A size in GB as typed ("150", "150G", "150GB") as a whole number; fails if it is not one
+parse_gb() {
+  local v=${1%[Gg][Bb]}
+  v=${v%[Gg]}
+  [[ $v =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$v"
+}
+
+# The disk cap a new install gets when the machine's disk has FREE GB free: DISK_DEFAULT_GB, or less so that
+# DISK_RESERVE_GB stay free once the container has filled it
+default_disk_gb() {
+  local cap=$(($1 - DISK_RESERVE_GB))
+  ((cap < DISK_DEFAULT_GB)) || cap=$DISK_DEFAULT_GB
+  printf '%s\n' "$cap"
+}
+
+# How a NODE[DISK_GB] value reads: "a disk of 150 GB", or "no disk cap" (a plain directory, as before 0.4.0);
+# disk_size_text: "150 GB" or "no cap"
+disk_text() {
+  if [[ $1 =~ ^[0-9]+$ ]]; then printf 'a disk of %s GB' "$1"; else printf 'no disk cap'; fi
+}
+disk_size_text() {
+  if [[ $1 =~ ^[0-9]+$ ]]; then printf '%s GB' "$1"; else printf 'no cap'; fi
+}
+
 # Whether version $1 is newer than version $2 (MAJOR.MINOR.PATCH; 0.10.0 is newer than 0.9.1)
 version_newer() {
   [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $1 != "$2" ]] || return 1
@@ -364,6 +398,26 @@ Persistent=true
 WantedBy=timers.target
 UNIT
 }
+# The container's capped disk: the image, mounted where the container's files are. node-runner.service pulls it in
+# (RequiresMountsFor), as does every command that works on the container's files (mount_rootfs).
+mount_unit_text() {
+  cat <<UNIT
+# Written by node-runner (https://github.com/un-canon/node-runner): the container's disk, capped at the size of its
+# image; change the cap with \`node-runner set --disk GB\`.
+[Unit]
+Description=node-runner: the container's disk
+Documentation=https://github.com/un-canon/node-runner
+RequiresMountsFor=$STATE_DIR
+
+[Mount]
+What=$IMAGE
+Where=$ROOTFS
+Type=ext4
+# discard: what the container deletes goes back to the machine's disk (the image is a sparse file)
+Options=loop,discard,noatime
+UNIT
+}
+
 # The service that makes a planned change once the running job has finished (set). It goes when the change is made or
 # called off; until then it also runs at boot, before the container starts, so the change is made then.
 planned_service_text() {
@@ -412,7 +466,7 @@ conf_write() {
   mv "$tmp" "$file"
 }
 
-readonly NODE_KEYS=(CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW MIRROR SECURITY_MIRROR PACKAGES EXTRA_PACKAGES AUTO_UPDATE UPKEEP INSTALLED)
+readonly NODE_KEYS=(CPUS CORES CPU_LIST MEMORY_GB DISK_GB PROXY ALLOW MIRROR SECURITY_MIRROR PACKAGES EXTRA_PACKAGES AUTO_UPDATE UPKEEP INSTALLED)
 readonly RUNNER_KEYS=(URL NAME LABELS GROUP REGISTERED)
 
 load_node() {
@@ -552,6 +606,7 @@ read_token() {
 # setup and upkeep only; jobs never run this way.
 container_root() {
   local extra=()
+  mount_rootfs
   [[ -n ${RUNNER_TARBALL-} ]] && extra+=(--bind-ro="$RUNNER_TARBALL:/run/node-runner-runner.tgz")
   SYSTEMD_NSPAWN_TMPFS_TMP=0 systemd-nspawn --quiet --register=no --directory="$ROOTFS" \
     --private-users=pick --private-users-ownership=auto --resolv-conf=bind-host --timezone=off \
@@ -559,8 +614,22 @@ container_root() {
 }
 
 build_rootfs() {
-  [[ -x $ROOTFS/usr/bin/bash ]] && return 0
+  mount_rootfs
+  if [[ -x $ROOTFS/usr/bin/bash ]]; then
+    # built by an earlier attempt: an image keeps its size; a directory moves into an image when this one asks for a cap
+    if [[ -f $IMAGE ]]; then
+      local had=$(($(stat -c %s "$IMAGE") / 1024 / 1024 / 1024))
+      [[ ${NODE[DISK_GB]-} == "$had" ]] ||
+        note "The container's disk from the earlier attempt stays at $had GB (change it later: sudo node-runner set --disk GB)."
+      NODE[DISK_GB]=$had
+    elif capped; then
+      migrate_to_image
+    fi
+    return 0
+  fi
   local partial=$STATE_DIR/rootfs.partial rc pid status=0
+  # an image from an earlier attempt that stopped while filling it
+  drop_image
   step "Building the container's Ubuntu 24.04 (debootstrap from ${NODE[MIRROR]})"
   rm -rf --one-file-system "$partial"
   mkdir -p "$partial"
@@ -578,7 +647,154 @@ build_rootfs() {
   trap - INT TERM HUP
   rm -f "$rc"
   ((status == 0)) || die "debootstrap failed; check the mirror (--mirror URL)"
-  mv "$partial" "$ROOTFS"
+  if capped; then
+    step "Moving it into its disk ($(disk_text "${NODE[DISK_GB]}"))"
+    into_image "$partial" || die "could not make the container's disk ($IMAGE); see above"
+  else
+    rmdir "$ROOTFS" 2>/dev/null || true
+    mv -T "$partial" "$ROOTFS"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The container's disk (ADR-0006): a plain directory, or with a cap an ext4 image mounted where the directory was
+
+capped() { [[ ${NODE[DISK_GB]-} =~ ^[0-9]+$ ]]; }
+
+# GB free on the machine's disk for the container: what df shows free, plus what its image already holds
+free_gb() {
+  local avail held=0 d=$STATE_DIR
+  # (before the install makes it, the directory it will be in)
+  while [[ ! -d $d ]]; do d=$(dirname "$d"); done
+  avail=$(df -B1 --output=avail "$d" | tail -n 1 | tr -d ' ')
+  [[ -f $IMAGE ]] && held=$(($(stat -c '%b * %B' "$IMAGE")))
+  printf '%s\n' $(((avail + held) / 1024 / 1024 / 1024))
+}
+
+# GB the container's files take: what its disk has in use, or for a directory what du counts
+used_gb() {
+  local bytes
+  if mountpoint -q "$ROOTFS"; then
+    bytes=$(df -B1 --output=used "$ROOTFS" | tail -n 1 | tr -d ' ')
+  else
+    bytes=$(du -sxB1 "$ROOTFS" 2>/dev/null | cut -f1 || true)
+  fi
+  printf '%s\n' $(((${bytes:-0} + 1024 * 1024 * 1024 - 1) / 1024 / 1024 / 1024))
+}
+
+# Mounts the container's disk when it has a cap: setup, upkeep and the service work on the files in it
+mount_rootfs() {
+  [[ -f $IMAGE && -f $MOUNT_UNIT_FILE ]] || return 0
+  mountpoint -q "$ROOTFS" && return 0
+  systemctl start "$MOUNT_UNIT" || die "could not mount the container's disk ($IMAGE): sudo journalctl -u '$MOUNT_UNIT'"
+}
+
+# Removes the image and its mount (the container must be stopped)
+drop_image() {
+  [[ -e $IMAGE || -e $MOUNT_UNIT_FILE ]] || return 0
+  systemctl stop "$MOUNT_UNIT" 2>/dev/null || true
+  rm -f "$IMAGE" "$IMAGE.partial" "$MOUNT_UNIT_FILE"
+  systemctl daemon-reload
+}
+
+# Puts the container's files from the directory SRC into a new image of NODE[DISK_GB] GB and mounts it on ROOTFS,
+# then removes SRC. Fails, with the image gone and SRC as it was, if anything goes wrong.
+into_image() {
+  local src=$1
+  rm -f "$IMAGE.partial"
+  if ! truncate -s "${NODE[DISK_GB]}G" "$IMAGE.partial" || ! mkfs.ext4 -q -F -m 0 -L node-runner "$IMAGE.partial"; then
+    rm -f "$IMAGE.partial"
+    return 1
+  fi
+  mv "$IMAGE.partial" "$IMAGE"
+  mount_unit_text >"$MOUNT_UNIT_FILE"
+  systemctl daemon-reload
+  mkdir -p "$ROOTFS"
+  if ! systemctl start "$MOUNT_UNIT" || ! cp -a --sparse=always "$src/." "$ROOTFS/"; then
+    drop_image
+    return 1
+  fi
+  rm -rf --one-file-system "$src"
+}
+
+# A node without a cap gets one: its files move from the directory into an image (the container is stopped)
+migrate_to_image() {
+  local old=$STATE_DIR/rootfs.directory used free
+  [[ ! -e $old ]] || die "$old is in the way (left by an attempt that stopped?); move it away, then try again"
+  used=$(used_gb)
+  free=$(df -B1G --output=avail "$STATE_DIR" | tail -n 1 | tr -dc 0-9)
+  ((free > used + 1)) || die "moving the container's $used GB into its disk needs as much free space on this machine's disk, and it has $free GB"
+  step "Moving the container's files ($used GB) into its disk ($(disk_text "${NODE[DISK_GB]}"))"
+  mv "$ROOTFS" "$old"
+  if ! into_image "$old"; then
+    rmdir "$ROOTFS" 2>/dev/null || true
+    mv -T "$old" "$ROOTFS" || die "could not move the container's files into a disk image; they are in $old: move that back to $ROOTFS"
+    die "could not move the container's files into a disk image; they stay where they were, without a cap"
+  fi
+}
+
+# A larger cap: the image grows, and so does its filesystem; while the container runs, mounted (ext4 grows online)
+grow_image() {
+  local dev rc=0
+  truncate -s "${NODE[DISK_GB]}G" "$IMAGE"
+  if systemctl is-active --quiet "$UNIT"; then
+    # the loop device reads the file's new size, then the filesystem takes it
+    dev=$(findmnt -n -o SOURCE --target "$ROOTFS")
+    losetup -c "$dev"
+    resize2fs "$dev" >/dev/null 2>&1 ||
+      die "could not grow the container's disk while it runs; pause the node (sudo node-runner pause), run this again, then resume"
+  else
+    systemctl stop "$MOUNT_UNIT" || die "could not unmount the container's disk: something still uses $ROOTFS"
+    e2fsck -fp "$IMAGE" >/dev/null || rc=$?
+    ((rc <= 1)) || die "the container's disk has errors e2fsck could not fix: sudo e2fsck -f $IMAGE"
+    resize2fs "$IMAGE" >/dev/null 2>&1 || die "could not grow the container's disk to ${NODE[DISK_GB]} GB"
+    mount_rootfs
+  fi
+}
+
+# A smaller cap: ext4 shrinks only while unmounted, so the container must be stopped
+shrink_image() {
+  local rc=0
+  systemctl stop "$MOUNT_UNIT" || die "could not unmount the container's disk: something still uses $ROOTFS"
+  e2fsck -fp "$IMAGE" >/dev/null || rc=$?
+  ((rc <= 1)) || die "the container's disk has errors e2fsck could not fix: sudo e2fsck -f $IMAGE"
+  resize2fs "$IMAGE" "${NODE[DISK_GB]}G" >/dev/null 2>&1 || die "could not shrink the container's disk to ${NODE[DISK_GB]} GB"
+  truncate -s "${NODE[DISK_GB]}G" "$IMAGE"
+  mount_rootfs
+}
+
+# Whether going from the cap WAS to NODE[DISK_GB] needs the container stopped: a first cap moves its files, and a
+# smaller one shrinks the filesystem; a larger one grows it while it runs
+disk_needs_stop() {
+  local was=$1
+  capped || return 1
+  [[ $was =~ ^[0-9]+$ ]] || return 0
+  ((NODE[DISK_GB] < was))
+}
+
+# Makes the container's disk what NODE[DISK_GB] says, from the cap WAS; the caller stops the container first when
+# disk_needs_stop says so
+apply_disk() {
+  local was=$1
+  [[ ${NODE[DISK_GB]-} != "$was" ]] && capped || return 0
+  if [[ ! $was =~ ^[0-9]+$ ]]; then
+    migrate_to_image
+  elif ((NODE[DISK_GB] > was)); then
+    grow_image
+  else
+    shrink_image
+  fi
+}
+
+# For status: "12 GB used of 150 GB", or "12G in /var/lib/node-runner, no cap"
+disk_status() {
+  if capped && mountpoint -q "$ROOTFS"; then
+    printf '%s GB used of %s GB' "$(used_gb)" "${NODE[DISK_GB]}"
+  elif capped; then
+    printf '%s GB (not mounted)' "${NODE[DISK_GB]}"
+  else
+    printf '%s in %s, no cap (cap it: sudo node-runner set --disk GB)' "$(du -sh --one-file-system "$STATE_DIR" 2>/dev/null | cut -f1)" "$STATE_DIR"
+  fi
 }
 
 container_leader() { machinectl show "$MACHINE" --property=Leader --value 2>/dev/null; }
@@ -672,6 +888,8 @@ planned_text() {
   [[ ${now[CPU_LIST]-} == "${later[CPU_LIST]-}" ]] ||
     out+=", CPUs ${now[CPU_LIST]-} (${now[CPUS]-}) to ${later[CPU_LIST]-} (${later[CPUS]-})"
   [[ ${now[MEMORY_GB]-} == "${later[MEMORY_GB]-}" ]] || out+=", memory ${now[MEMORY_GB]-} GB to ${later[MEMORY_GB]-} GB"
+  [[ $(disk_size_text "${now[DISK_GB]-}") == "$(disk_size_text "${later[DISK_GB]-}")" ]] ||
+    out+=", disk $(disk_size_text "${now[DISK_GB]-}") to $(disk_size_text "${later[DISK_GB]-}")"
   [[ ${now[PROXY]-} == "${later[PROXY]-}" ]] || out+=", proxy ${now[PROXY]:-none} to ${later[PROXY]:-none}"
   [[ ${now[ALLOW]-} == "${later[ALLOW]-}" ]] || out+=", allowed ${now[ALLOW]:-none} to ${later[ALLOW]:-none}"
   printf '%s' "${out#, }"
@@ -750,9 +968,11 @@ cmd_apply_planned() {
   local what
   what=$(planned_text "$CONF" "$PLANNED")
   load_node
+  local was_disk=${NODE[DISK_GB]-}
   # should the change fail, the runner still starts again, as it was, and status shows the change as failed
   trap 'systemctl is-enabled --quiet "$UNIT" && systemctl start --no-block "$UNIT"' EXIT
-  for k in CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW; do NODE[$k]=${planned[$k]-}; done
+  for k in CPUS CORES CPU_LIST MEMORY_GB DISK_GB PROXY ALLOW; do NODE[$k]=${planned[$k]-}; done
+  apply_disk "$was_disk"
   save_node
   write_unit
   refresh_env
@@ -765,6 +985,11 @@ cmd_apply_planned() {
 
 write_unit() {
   local cpus=${NODE[CPU_LIST]} mem=${NODE[MEMORY_GB]}
+  if [[ -f $IMAGE ]]; then
+    mount_unit_text >"$MOUNT_UNIT_FILE"
+    systemctl daemon-reload
+    mount_rootfs
+  fi
   printf 'nameserver %s\noptions edns0 trust-ad\n' "$DNS_ADDR" >"$STATE_DIR/resolv.conf"
   # the container's own resolv.conf is where that file is mounted: a plain file, not a link into /run
   if [[ -L $ROOTFS/etc/resolv.conf || ! -f $ROOTFS/etc/resolv.conf ]]; then
@@ -778,7 +1003,8 @@ Description=node-runner: GitHub Actions runner container
 Documentation=https://github.com/un-canon/node-runner
 Wants=network-online.target
 After=network-online.target
-RequiresMountsFor=$STATE_DIR
+# with a disk cap, the image mounted there ($MOUNT_UNIT)
+RequiresMountsFor=$ROOTFS
 
 [Service]
 # The container runs only the runners, as the unprivileged user $RUNNER_USER: no init, no capabilities, no new
@@ -1306,9 +1532,10 @@ Usage: sudo node-runner COMMAND [OPTIONS]
 
   install     set the machine up and register the first runner
   register    register this node with another repository (or organization)
-  set         change what jobs may use: --cpus, --cores, --cpu-list, --memory, --proxy, --allow; --auto-update.
-              What would cut a running job short (less memory, a new proxy or allow list) waits for it; so does
-              anything with --after-job. The runner takes no new job meanwhile. set --cancel calls such a change off
+  set         change what jobs may use: --cpus, --cores, --cpu-list, --memory, --disk, --proxy, --allow;
+              --auto-update. What would cut a running job short (less memory or disk, a first disk cap, a new proxy
+              or allow list) waits for it; so does anything with --after-job. The runner takes no new job meanwhile.
+              set --cancel calls such a change off
   status      what the node is doing, its limits and its runners
   check       test the isolation from inside the container (no root, no host files, internet only)
   logs        the runners' output (journalctl options pass through)
@@ -1334,6 +1561,9 @@ Options for install and set:
   --cores N            how many whole cores jobs may use, with all their threads
   --cpu-list LIST      exactly which CPUs, e.g. 8-15,24-31
   --memory GB          how much memory jobs may use, in GB
+  --disk GB|none       the container's disk, in GB (default $DISK_DEFAULT_GB, or what this machine's disk can give
+                       while $DISK_RESERVE_GB GB stay free); none: no cap. Jobs that fill it get "No space left on
+                       device", and this machine's disk keeps the rest
   --proxy URL          HTTP proxy for the runner and jobs (none to remove); a proxy on 127.0.0.1 works too
   --allow LIST         private endpoints jobs may still reach, e.g. "10.0.0.5:3142" (none to clear)
   --mirror URL         Ubuntu mirror for the container (default: this machine's)
@@ -1359,7 +1589,7 @@ parse_options() {
         key=${1#--}
         OPT[${key//-/_}]=1
         ;;
-      --url | --labels | --name | --group | --runner-tarball | --cpus | --cores | --cpu-list | --memory | --proxy | --allow | --mirror | --packages | --extra-packages | --auto-update)
+      --url | --labels | --name | --group | --runner-tarball | --cpus | --cores | --cpu-list | --memory | --disk | --proxy | --allow | --mirror | --packages | --extra-packages | --auto-update)
         key=${1#--}
         (($# >= 2)) || die "$1 needs a value"
         OPT[${key//-/_}]=$2
@@ -1430,6 +1660,43 @@ choose_limits() {
   NODE[CPUS]=$(count_cpus "$list")
   NODE[MEMORY_GB]=$gb
   NODE[CORES]=$(cores_in "$list" "$online" "$siblings")
+}
+
+# Fills NODE[DISK_GB] from --disk: a cap in GB, or none (no cap: the container's files in a plain directory). A new
+# install without --disk gets DISK_DEFAULT_GB, or what this machine's disk can give while DISK_RESERVE_GB stay free.
+choose_disk() {
+  local v=${OPT[disk]-} gb free max used
+  if [[ -z $v ]]; then
+    [[ ${1-} == install && -z ${NODE[DISK_GB]-} ]] || return 0
+    free=$(free_gb)
+    gb=$(default_disk_gb "$free")
+    ((gb >= DISK_MIN_GB)) || die "this machine's disk has $free GB free: the smallest disk for the container ($DISK_MIN_GB GB) needs $((DISK_MIN_GB + DISK_RESERVE_GB)) GB, as $DISK_RESERVE_GB GB stay free. Free some space, or install without a cap: --disk none"
+    ((gb == DISK_DEFAULT_GB)) || note "The container's disk is capped at $gb GB, what this machine's disk can give while $DISK_RESERVE_GB GB stay free (choose with --disk GB)."
+    NODE[DISK_GB]=$gb
+    return 0
+  fi
+  if [[ $v == none ]]; then
+    ! capped || die "--disk none: a cap stays once the container has one; give a larger cap instead (its disk is a sparse file: only what the container holds takes space)"
+    NODE[DISK_GB]=none
+    return 0
+  fi
+  gb=$(parse_gb "$v") || die "--disk: a size in GB, at least $DISK_MIN_GB (or none for no cap)"
+  ((gb >= DISK_MIN_GB)) || die "--disk: at least $DISK_MIN_GB GB"
+  if capped && ((gb <= NODE[DISK_GB])); then
+    if ((gb < NODE[DISK_GB])); then
+      # a smaller disk must still hold what the container has
+      mount_rootfs
+      used=$(used_gb)
+      ((gb >= used + 2)) || die "--disk: the container holds $used GB; give it at least $((used + 2)) GB"
+    fi
+  else
+    free=$(free_gb)
+    max=$((free - DISK_RESERVE_GB))
+    # files that move from the directory into the image free their space
+    capped || [[ -f $IMAGE || ! -d $ROOTFS ]] || max=$((max + $(used_gb)))
+    ((gb <= max)) || die "--disk: this machine's disk can give the container at most $max GB, as $DISK_RESERVE_GB GB stay free"
+  fi
+  NODE[DISK_GB]=$gb
 }
 
 # Validates --proxy and --allow into NODE
@@ -1513,6 +1780,7 @@ cmd_install() {
   note "Jobs run as an unprivileged user, see none of this machine's files and reach only the public internet."
   choose_registration
   choose_limits
+  choose_disk install
   choose_network
   local token
   say ''
@@ -1574,8 +1842,8 @@ cmd_install() {
 
 summary() {
   say ''
-  say "${BOLD}Done${RESET} in $1 min. Jobs get $(limits_text)."
-  say "  Change that:         sudo node-runner set --cpus N --memory GB"
+  say "${BOLD}Done${RESET} in $1 min. Jobs get $(limits_text), on $(disk_text "${NODE[DISK_GB]-}")."
+  say "  Change that:         sudo node-runner set --cpus N --memory GB --disk GB"
   say "  See what it does:    sudo node-runner status"
   say "  Stop taking jobs:    sudo node-runner pause      (and resume)"
   if [[ ${NODE[AUTO_UPDATE]-} == on ]]; then
@@ -1642,12 +1910,16 @@ cmd_set() {
     return
   fi
   refuse_if_planned
-  local restart=0 before_memory=${NODE[MEMORY_GB]:-0} k reason=''
+  # (a node installed before disk caps has no value: no cap)
+  NODE[DISK_GB]=${NODE[DISK_GB]:-none}
+  local restart=0 before_memory=${NODE[MEMORY_GB]:-0} k reason='' disk_stop=0
   local -A before=()
-  for k in CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW; do before[$k]=${NODE[$k]-}; done
+  for k in CPUS CORES CPU_LIST MEMORY_GB DISK_GB PROXY ALLOW; do before[$k]=${NODE[$k]-}; done
   if [[ -n ${OPT[cpus]-}${OPT[cores]-}${OPT[cpu_list]-}${OPT[memory]-} ]]; then choose_limits; fi
+  choose_disk
   choose_network
   [[ ${NODE[PROXY]-} != "${before[PROXY]}" || ${NODE[ALLOW]-} != "${before[ALLOW]}" ]] && restart=1
+  [[ ${NODE[DISK_GB]-} != "${before[DISK_GB]}" ]] && disk_needs_stop "${before[DISK_GB]}" && disk_stop=1
   # What would cut a running job short waits for it to finish: less memory could get it killed, and a new proxy or
   # allow list restarts the container. With --after-job any change waits. The runner takes no new job meanwhile; the
   # planned service (planned_service_text) makes the change once the job is done.
@@ -1659,6 +1931,8 @@ cmd_set() {
       reason='less memory could get it killed, so '
     elif ((restart)); then
       reason='the container restarts for a new proxy or allow list, so '
+    elif ((disk_stop)); then
+      reason='the container stops while its disk changes, so '
     fi
   elif [[ ${OPT[after_job]-} == 1 ]]; then
     say "No job is running, so the change is made now."
@@ -1675,20 +1949,31 @@ cmd_set() {
     auto_update_said
     return
   fi
-  save_node
-  write_unit
   if systemctl is-active --quiet "$UNIT"; then
-    apply_limits
-    if ((restart)); then
+    if ((restart || disk_stop)); then
       drain_node
       systemctl stop "$UNIT"
-      refresh_env
+      # should the disk change fail, the runner starts again as it was
+      trap 'systemctl is-enabled --quiet "$UNIT" && systemctl start --no-block "$UNIT"' EXIT
+      apply_disk "${before[DISK_GB]}"
+      save_node
+      write_unit
+      ((restart)) && refresh_env
+      trap - EXIT
       start_node
+    else
+      apply_disk "${before[DISK_GB]}"
+      save_node
+      write_unit
+      apply_limits
     fi
-  elif ((restart)); then
-    refresh_env
+  else
+    apply_disk "${before[DISK_GB]}"
+    save_node
+    write_unit
+    ((restart)) && refresh_env
   fi
-  say "Jobs may use $(limits_text)${NODE[PROXY]:+; proxy ${NODE[PROXY]}}${NODE[ALLOW]:+; allowed ${NODE[ALLOW]}}."
+  say "Jobs may use $(limits_text), on $(disk_text "${NODE[DISK_GB]-}")${NODE[PROXY]:+; proxy ${NODE[PROXY]}}${NODE[ALLOW]:+; allowed ${NODE[ALLOW]}}."
   auto_update_said
 }
 auto_update_said() {
@@ -1698,11 +1983,11 @@ auto_update_said() {
     say "Automatic updates: off. Update with: sudo node-runner update"
   fi
 }
-# The limits and network settings that differ from those saved in the named array (CPUS, ..., ALLOW), if any
+# The limits and network settings that differ from those saved in the named array (CPUS, ..., DISK_GB, ..., ALLOW)
 changed_limits() {
   local -n changed_limits_was=$1
   local k out=''
-  for k in CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW; do [[ ${NODE[$k]-} == "${changed_limits_was[$k]-}" ]] || out+=" $k"; done
+  for k in CPUS CORES CPU_LIST MEMORY_GB DISK_GB PROXY ALLOW; do [[ ${NODE[$k]-} == "${changed_limits_was[$k]-}" ]] || out+=" $k"; done
   printf '%s' "${out# }"
 }
 
@@ -1852,7 +2137,7 @@ cmd_status() {
   say "  limits   $(limits_text)"
   [[ -n ${NODE[PROXY]-} ]] && say "  proxy    ${NODE[PROXY]}"
   [[ -n ${NODE[ALLOW]-} ]] && say "  allowed  ${NODE[ALLOW]}"
-  say "  disk     $(du -sh --one-file-system "$STATE_DIR" 2>/dev/null | cut -f1) in $STATE_DIR"
+  say "  disk     $(disk_status)"
   if [[ ${NODE[AUTO_UPDATE]-} == on ]]; then
     local next
     next=$(systemctl show "$UPDATE_UNIT.timer" --property=NextElapseUSecRealtime --value 2>/dev/null || true)
@@ -1974,10 +2259,11 @@ cmd_uninstall() {
   detach_network
   declare -gA NODE=([AUTO_UPDATE]=off)
   write_update_units
-  rm -f "$UNIT_FILE"
+  systemctl stop "$MOUNT_UNIT" 2>/dev/null || true
+  rm -f "$UNIT_FILE" "$MOUNT_UNIT_FILE"
   rm -rf "/etc/systemd/system/$UNIT.d" "/etc/systemd/system.control/$UNIT.d" "/run/systemd/system.control/$UNIT.d" \
     "/etc/systemd/system/$UPDATE_UNIT.service.d" "/etc/systemd/system/$UPDATE_UNIT.timer.d" \
-    "/etc/systemd/system/$PLANNED_UNIT.service.d"
+    "/etc/systemd/system/$PLANNED_UNIT.service.d" "/etc/systemd/system/$MOUNT_UNIT.d"
   systemctl daemon-reload
   systemctl reset-failed "$UNIT" 2>/dev/null || true
   rm -rf --one-file-system "$STATE_DIR"
