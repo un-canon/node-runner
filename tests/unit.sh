@@ -174,6 +174,31 @@ eq "${OPT[cores]}" 4
 eq "${OPT[yes]}" 1
 eq "${POSITIONAL[0]}" unregister-me
 
+it "a token read from standard input lands in the caller's variable, even one named token"
+caller() {
+  local token
+  OPT=([token_stdin]=1)
+  read_token token registration <<<'  AABBCCDDEEFFGGHHIIJJKKLLMM123 '
+  printf '%s' "${token-unset}"
+}
+eq "$(caller)" AABBCCDDEEFFGGHHIIJJKKLLMM123
+caller_other() {
+  local secret
+  OPT=([token_stdin]=1)
+  read_token secret removal <<<'AABBCCDDEEFFGGHHIIJJKKLLMM456'
+  printf '%s' "${secret-unset}"
+}
+eq "$(caller_other)" AABBCCDDEEFFGGHHIIJJKKLLMM456
+
+it "an answer lands in the caller's variable, even one named answer"
+caller_ask() {
+  local answer
+  open_tty() { TTY=0; }
+  ask answer "Remove everything? Type yes" yes
+  printf '%s' "${answer-unset}"
+}
+eq "$(caller_ask)" yes
+
 it "a token on the command line is refused"
 eq "$( (parse_options --token ABC) 2>&1)" "$(printf '%serror:%s the token is never taken from the command line (it would stay in your shell history); you will be asked for it, or use --token-stdin' "$RED" "$RESET")"
 

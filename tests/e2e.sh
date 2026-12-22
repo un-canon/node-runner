@@ -17,6 +17,14 @@ runners=/var/lib/node-runner/rootfs/opt/actions-runner
   exit 1
 }
 
+# A stock Ubuntu 24.04 lets AppArmor restrict unprivileged user namespaces; GitHub's images may lift that. Test as on
+# a stock machine.
+userns=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+if [[ -w $userns ]]; then
+  echo "AppArmor restriction of unprivileged user namespaces: $(cat "$userns") here, 1 for this test"
+  echo 1 >"$userns"
+fi
+
 step() { printf '\n\033[1m### %s\033[0m\n' "$*"; }
 diagnostics() {
   systemctl status node-runner --no-pager -l 2>&1 | head -n 30

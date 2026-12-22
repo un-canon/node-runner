@@ -422,30 +422,31 @@ open_tty() {
 
 # ask VAR "question" "default": a line from the terminal, or the default when there is none
 ask() {
-  local __var=$1 question=$2 default=${3-} answer=''
+  local __var=$1 __question=$2 __default=${3-} __answer=''
   open_tty
   if [[ $TTY == 1 ]]; then
-    printf '%s%s%s%s: ' "$BOLD" "$question" "$RESET" "${default:+ [$default]}" >&3
-    IFS= read -r answer <&3 || true
+    printf '%s%s%s%s: ' "$BOLD" "$__question" "$RESET" "${__default:+ [$__default]}" >&3
+    IFS= read -r __answer <&3 || true
   fi
-  printf -v "$__var" '%s' "${answer:-$default}"
+  printf -v "$__var" '%s' "${__answer:-$__default}"
 }
 
-# The registration token: from standard input with --token-stdin, else typed (not echoed)
+# The registration token: from standard input with --token-stdin, else typed (not echoed). Like ask, it fills the
+# caller's variable named $1; its own locals start with __ so that they cannot hide that variable.
 read_token() {
-  local __var=$1 what=$2 token=''
+  local __var=$1 __what=$2 __value=''
   if [[ ${OPT[token_stdin]-} == 1 ]]; then
-    IFS= read -r token || true
+    IFS= read -r __value || true
   else
     open_tty
-    [[ $TTY == 1 ]] || die "no terminal to ask for the $what token; pass it on standard input with --token-stdin"
-    printf '%s%s token%s (input hidden): ' "$BOLD" "$what" "$RESET" >&3
-    IFS= read -rs token <&3 || true
+    [[ $TTY == 1 ]] || die "no terminal to ask for the $__what token; pass it on standard input with --token-stdin"
+    printf '%s%s token%s (input hidden): ' "$BOLD" "$__what" "$RESET" >&3
+    IFS= read -rs __value <&3 || true
     printf '\n' >&3
   fi
-  token=${token//[[:space:]]/}
-  valid_token "$token" || die "that does not look like a $what token (letters and digits, from the repository's Settings > Actions > Runners page)"
-  printf -v "$__var" '%s' "$token"
+  __value=${__value//[[:space:]]/}
+  valid_token "$__value" || die "that does not look like a $__what token (letters and digits, from the repository's Settings > Actions > Runners page)"
+  printf -v "$__var" '%s' "$__value"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
