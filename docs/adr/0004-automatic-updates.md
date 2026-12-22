@@ -57,3 +57,22 @@ fails. The node must keep serving jobs with what it had and finish the update la
   trust this repository's account. It needs a new ADR: who holds the key, and how a node learns it.
 - The end-to-end test publishes stand-in releases from the script under test (older, tampered, newer) and checks
   that only the newer one is installed, by the timer's own service, and that an unfinished update is finished.
+
+## Amendment (0.6.0): a release publishes itself once CI has passed on main
+
+The repository's owner asked for releases to go out without a step by hand. Until now a person published each one on
+GitHub's release page (or pushed its tag), and kept the rule above that a release goes out only from a `main` whose
+end-to-end test passed.
+
+- The `release` workflow also runs when the `ci` workflow completes. If that run passed, on a push to this
+  repository's `main`, and the script's version at that commit has no tag yet, it tags the commit `vX.Y.Z` and
+  publishes the release with both files. A run for a pull request never publishes: it can come from a fork, from a
+  branch of any name. A release published on GitHub's page, or a pushed tag, gets the files as before.
+- The rule is now kept by the workflow: the release is the exact commit on which CI passed, both package sets'
+  end-to-end tests included.
+- Who can run code as root on nodes with automatic updates does not change: whoever controls `main` could always
+  publish a release. What goes is the moment in which a person looks before a release goes out: a merge that raises
+  the version reaches those nodes within a day. A merge that does not raise it is not published; it goes out with
+  the next version.
+- Tags and releases made with the workflow's own token start no other workflow (GitHub's rule against loops), so the
+  run that makes the tag also attaches the files.

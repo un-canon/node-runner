@@ -1,9 +1,16 @@
 name: release
-# Publishing a release on GitHub's release page (which makes the tag) or pushing a tag: either way the release gets
-# the script and its checksum file, and is created when only the tag exists. A release made on the page starts this
-# twice (tag and release); the runs take turns and give the same result. Nodes with automatic updates on download
-# both files from the latest release (ADR-0004), so a release must carry both.
+# Every release carries the script and its checksum file: nodes with automatic updates download both from the latest
+# release (ADR-0004). A release is published in one of three ways, and each ends with the same release:
+# - by itself, once CI has passed on a main whose version has no tag yet (ADR-0004, amendment 0.6.0);
+# - from GitHub's release page, which makes the tag, or by pushing a tag: the run adds the files and the notes.
+# A release made on the page starts this twice (tag and release); the runs take turns and give the same result. Tags
+# and releases that this workflow makes with its own token start no further runs, so the run that makes one also
+# attaches the files.
 on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
   push:
     tags: ['v*']
   release:
@@ -13,18 +20,51 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release
 
 jobs:
   release:
+    # From CI, only a run that passed on a push to this repository's main: never a pull request's run, which can come
+    # from a fork's branch of any name
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
+    env:
+      # the commit CI passed on, which need not be main's newest; for a tag or a release, the tagged commit
+      COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
-      - name: the tag matches the script's version
-        run: test "v$(bash node-runner version | cut -d' ' -f2)" = "$GITHUB_REF_NAME"
+        with:
+          ref: ${{ env.COMMIT }}
+      - name: which release, and whether it is still to be published
+        id: which
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          version=$(bash node-runner version | cut -d' ' -f2)
+          if [[ $EVENT == workflow_run ]]; then
+            tag=v$version
+            # a version with a tag was published before, or is being published from the page: nothing to do
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+              echo "$tag has a tag already: nothing to publish"
+              tag=''
+            fi
+          else
+            tag=$GITHUB_REF_NAME
+            if [[ v$version != "$tag" ]]; then
+              echo "::error::the tag $tag does not match the script's version ($version)"
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
       - name: publish the release with the script and its checksum
+        if: steps.which.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.which.outputs.tag }}
         run: |
           sha256sum node-runner >node-runner.sha256
           sha=$(cut -c1-64 node-runner.sha256)
@@ -32,7 +72,7 @@ jobs:
           Install on Ubuntu 24.04 or later:
 
           \`\`\`sh
-          curl -fsSLO https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/node-runner
+          curl -fsSLO https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/node-runner
           echo "$sha  node-runner" | sha256sum -c -
           sudo bash node-runner install --url https://github.com/OWNER/REPO
           \`\`\`
@@ -42,10 +82,12 @@ jobs:
 
           SHA-256 of \`node-runner\`: \`$sha\`. See the README for the options and what jobs can and cannot do.
           NOTES
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if gh release view "$TAG" >/dev/null 2>&1; then
             # published from GitHub's release page, which made the tag: add the files and these notes to it
-            gh release upload "$GITHUB_REF_NAME" node-runner node-runner.sha256 --clobber
-            gh release edit "$GITHUB_REF_NAME" --title "node-runner $GITHUB_REF_NAME" --notes-file notes.md
+            gh release upload "$TAG" node-runner node-runner.sha256 --clobber
+            gh release edit "$TAG" --title "node-runner $TAG" --notes-file notes.md
           else
-            gh release create "$GITHUB_REF_NAME" node-runner node-runner.sha256 --title "node-runner $GITHUB_REF_NAME" --notes-file notes.md
+            # a pushed tag, or CI on main: --target makes the tag on the commit CI passed on when there is none yet
+            gh release create "$TAG" node-runner node-runner.sha256 --target "$COMMIT" --title "node-runner $TAG" \
+              --notes-file notes.md
           fi

@@ -118,10 +118,10 @@ a running job, the automatic update waits for its next look.
 `sudo node-runner set --auto-update on` (or `install ... --auto-update on`) makes the machine do this by itself once
 a day, at a random time in the first hours after midnight, catching up after it was switched off;
 `set --auto-update off` stops it. It is off unless the owner turns it on, because of what it means: whoever can
-publish releases of this repository can then run code as root on the machine, without the owner looking first. The
-download must match the checksum published with it, which catches a damaged download but not a bad release. Turn it
-on only if you trust this repository's maintainers as much as the script you installed
-([ADR-0004](docs/adr/0004-automatic-updates.md)).
+change this repository's `main` can then run code as root on the machine, without the owner looking first (a change
+that raises the version is published as a release by itself once CI has passed). The download must match the
+checksum published with it, which catches a damaged download but not a bad release. Turn it on only if you trust
+this repository's maintainers as much as the script you installed ([ADR-0004](docs/adr/0004-automatic-updates.md)).
 
 The version before an update stays as `/usr/local/sbin/node-runner.previous`. To go back to it:
 
@@ -237,8 +237,9 @@ GitHub runner and checks an install that stops part way, isolation, limits, rest
 registration, upgrade, the disk, reports to a stand-in monitor with the faults they carry, updates from stand-in
 releases and uninstall.
 
-Releases: bump `VERSION` in the script, merge, then publish a release named `vX.Y.Z` on GitHub's release page (or
-push the tag); the `release` workflow attaches `node-runner` and `node-runner.sha256`, which `update` downloads.
+Releases: bump `VERSION` in the script and merge. Once CI has passed on that commit of `main`, the `release`
+workflow tags it `vX.Y.Z` and publishes the release with `node-runner` and `node-runner.sha256`, which `update`
+downloads. A release published on GitHub's page, or a pushed tag, gets the same two files.
 Rules for contributors (people and agents): [AGENTS.md](AGENTS.md).
 
 ## License
