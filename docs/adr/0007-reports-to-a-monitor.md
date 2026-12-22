@@ -1,0 +1,102 @@
+# ADR-0007: Reports to a monitor, off by default, with a key that can only report
+
+- Status: proposed
+
+## Context
+
+GitHub's list of runners says whether a runner is online and whether it is busy. It does not say why one fails: a
+job killed for memory, a full disk, a runner that cannot reach GitHub, a deleted registration, a wrong clock. The
+people who run the repositories keep a monitor site. It shows such faults for the machines that report them, and
+they asked for marks on runners with a memory overrun, a network failure or another problem. A node-runner machine
+reports nothing, so the monitor shows GitHub's state alone.
+
+A node-runner machine belongs to someone else (ADR-0002). Anything that leaves it, beyond the runner's own traffic
+to GitHub, is the owner's choice. Any credential kept on it must be worth no more than its one use, because whoever
+reads it (the owner, a backup, an intruder) gets exactly that. Jobs must never see it.
+
+The monitor sits behind Cloudflare Access. Members sign in through an identity provider; a machine cannot. A machine
+can present a service token instead: two headers, `CF-Access-Client-Id` and `CF-Access-Client-Secret`. Access
+checks them before the request reaches the site. A token can be limited to one path of the site, by an Access
+application for that path, and it can be revoked at Access at any time.
+
+## Decision
+
+1. **Off unless the owner turns it on.**
+   - `sudo node-runner set --report URL [--report-id ID]` asks for the report key at a hidden prompt.
+     `--report-key-stdin` reads the key from standard input instead.
+   - It sends a first report at once. Reporting turns on only if the monitor accepts that report; otherwise the
+     command says how it was answered and changes nothing.
+   - `set --report off` turns reporting off and deletes the key, and so does `uninstall`.
+   - `status` says where reports go, when the last one went, and how it was answered.
+   - There is no `--report-key` option: the installer refuses it, as it refuses `--token` (ADR-0003).
+2. **The key.**
+   - With `--report-id`, the monitor sits behind Cloudflare Access. The id is a service token's Client ID, which is
+     not a secret and is kept in `node.conf`. The key is the token's Client Secret, and reports carry both headers.
+   - Without `--report-id`, the key is sent as `Authorization: Bearer KEY`.
+   - The monitor's admin issues one key per machine and revokes it at the monitor. With Access, the admin limits
+     the token to the report path. The machine's owner types the key once.
+   - The key must be printable ASCII without spaces, 16 to 1024 characters, and the id letters, digits, `.`, `_` and
+     `-`. Both are checked before use, so neither can add a header line.
+3. **Where the key is kept.**
+   - In `/etc/node-runner/report.key`, mode 0600, owned by root. It is written to a temporary file in the same
+     directory under umask 077, then renamed into place.
+   - Never on a command line: curl reads the header lines from its standard input (`-H @-`, curl 7.55 and later;
+     Ubuntu 24.04 has 8.5).
+   - Never in a log, in the journal or in `status`.
+   - Never in the container. The container has its own root and does not see `/etc/node-runner`, so jobs cannot read
+     the key.
+4. **What a report holds: flags and counters only, in the monitor's format.**
+   - `name`: the runner's name as registered with GitHub.
+   - `phase`: one of `online`, `paused`, `offline`, `draining`, `upgrading`, `updating` or `removing`.
+   - `working`: whether a job runs.
+   - `agent` and `client`: `node-runner` and its version.
+   - `cpus`, `memoryGb`, `diskGb`: the limits (`diskGb` is null without a cap).
+   - `faults`: the faults found (item 6).
+
+   A report holds no log lines, file paths, addresses, host name or token, and nothing about the machine beyond the
+   limits. A machine whose runners are registered under several names sends one report per name. Several
+   registrations under one name send one report.
+5. **How it is sent.**
+   - A timer on the machine (`node-runner-report.timer`) runs `node-runner _report` as root every 30 s, and once
+     after boot. It runs on the machine's own network, never in the container.
+   - Each run sends one HTTPS POST per name, with `--proto =https`, at most 10 s, no redirects followed, and through
+     `--proxy` when the node has one.
+   - One more report goes right after a change worth showing: `pause`, `resume`, `set`, a drain, an upgrade.
+   - A failed report is not retried before the next run.
+   - Nothing in the answer is acted on. The answer's `Team-Time` header (the monitor's clock) is read for the clock
+     check (item 6); the rest is ignored. Remote changes of the limits, if they come, need a switch of their own
+     and an ADR of their own.
+6. **The faults node-runner finds.**
+   - The kinds, levels and thresholds are those of the monitor's other nodes. Each fault's time is when its spell
+     began, kept in `/var/lib/node-runner/report/` (root only).
+   - **memory**, attention: the container's `memory.events` counts an OOM kill. The kernel's log (`journalctl -k`)
+     says when it happened, and the runners' job logs say which job it hit. The fault stays while that job is among
+     the newest five, for a day at most, and until the memory is raised above what the job had.
+   - **disk**, attention at 85% of the cap between jobs, and down at 95%. Also attention when the filesystem under
+     the sparse image has less than 10 GB free and the image could still grow past that (ADR-0006).
+   - **network**, down: for a minute or more the runner has said that it cannot reach GitHub
+     (`Runner connect error`) while the container runs.
+   - **service**, down: the container has been stopped for two minutes while it is enabled and nothing of
+     node-runner's stopped it, or systemd has restarted it three times in ten minutes.
+   - **registration**, down: the runner says GitHub deleted its registration, or that it is not configured.
+   - **clock**, down when GitHub refused the runner for its clock. Attention when the machine's clock is a minute or
+     more off the monitor's (the container shares the machine's clock).
+   - **outdated**, attention: the container's setup is older than node-runner (`node-runner upgrade` is due).
+   - **cut-off job**, attention, for a day: node-runner stopped a running job, through `--now` or because a job
+     slipped in during a drain.
+   - `status` lists the faults of the last report, as the monitor shows them.
+
+## Consequences
+
+- The monitor shows the faults of node-runner machines beside those of its other nodes. A machine that does not
+  report still shows GitHub's state alone.
+- The owner sees in `status` that the machine reports, and where to. The README lists every field.
+- A leaked key lets its holder send false reports for that machine, and nothing else. It cannot register runners,
+  reach GitHub, or reach the rest of the site, because Access limits the token to the report path. The admin
+  revokes the key at the monitor.
+- An expired or revoked key shows in `status` as a refused report. The monitor then shows that machine's last report
+  as old, and after a day it shows GitHub's state alone. A new key is set with `set --report` again.
+- Each runner name costs one small HTTPS request every 30 s.
+- Faults are judged only while reporting is on, because the judging is part of `_report`.
+- The end-to-end test reports to a local HTTPS listener. It checks every field, and it checks that the key appears
+  in no file but `report.key`, in no journal line and in no process's arguments.
