@@ -76,7 +76,8 @@ listening() { journalctl -u node-runner -o cat --no-pager | grep -c 'Listening f
 listening_since() { (($(listening) >= $1 + $2)); }
 # true once the queued job was taken and runs: the listener removed the job file, and a worker runs. (A worker alone
 # could be the previous job, which reports its result after its last step.)
-running_job() { [[ ! -f $runners/example-one/job ]] && "$nr" status | grep -q 'running a job'; }
+# (No "| grep -q" here: with pipefail, status ends with SIGPIPE once grep has its match, and the check fails.)
+running_job() { [[ ! -f $runners/example-one/job && $("$nr" status) == *'running a job'* ]]; }
 # true once the job history has $1 lines (wait_for runs it again each second; a "$(...)" argument would be read once)
 recorded() { [[ $(wc -l <"$history") == "$1" ]]; }
 # true once $1 jobs have started since the machine's journal began
