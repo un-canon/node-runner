@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION=0.2.1
+readonly VERSION=0.3.0
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
 readonly UPKEEP=3
 # The first upkeep whose container stops taking jobs when asked (start_script: SIGUSR1, SIGUSR2)

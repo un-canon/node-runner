@@ -22,7 +22,7 @@ way in for whoever finds it.
   checked to be letters and digits only before it is placed in that script.
 - Nothing that node-runner writes (its configuration, the unit, the container) contains the token. The runner keeps
   only the credentials GitHub issues at registration, as GitHub's own installer does.
-- Every registration carries the label `node-runner` before the owner's own (since 0.2.1), so that tools can tell
+- Every registration carries the label `node-runner` before the owner's own (since 0.3.0), so that tools can tell
   node-runner's runners from others in GitHub's list. Labels choose where jobs run; they grant nothing. GitHub cannot
   rename a runner: a new name is a new registration, with a new token, and the old entry is deleted on GitHub.
 - Removing access is done on GitHub: deleting the runner in the repository's settings stops it at once, whatever

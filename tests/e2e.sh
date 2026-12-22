@@ -74,6 +74,8 @@ wait_for() {
 listening() { journalctl -u node-runner -o cat --no-pager | grep -c 'Listening for Jobs' || true; }
 # true once the runners said it $2 more times than the count $1
 listening_since() { (($(listening) >= $1 + $2)); }
+# true once the job history has $1 lines (wait_for runs it again each second; a "$(...)" argument would be read once)
+recorded() { [[ $(wc -l <"$history") == "$1" ]]; }
 # How many lines of the runners' output contain $1
 said() { journalctl -u node-runner -o cat --no-pager | grep -c -- "$1" || true; }
 # A command in the container, as a job runs
@@ -249,7 +251,7 @@ expect "the service is active again" systemctl is-active --quiet node-runner
 expect "the service starts at boot again" systemctl is-enabled --quiet node-runner
 wait_for 60 "the runner listens again" listening_since "$heard" 1
 wait_for 30 "the job queued during the pause runs now" test ! -f "$runners/example-one/job"
-wait_for 30 "and is recorded" eq "$(wc -l <"$history")" 3
+wait_for 30 "and is recorded" recorded 3
 
 step "a pause stopped while it waits leaves the node taking jobs"
 echo 10 >"$runners/example-one/job"

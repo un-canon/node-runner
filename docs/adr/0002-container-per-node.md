@@ -68,13 +68,15 @@ from the machine's own apt mirror, run by `node-runner.service` with systemd-nsp
   with `MemorySwapMax=0`. `--cpus N` takes whole cores first, from the highest-numbered core down, so the machine's
   own programs and jobs share as few cores as possible; `--cores N` and `--cpu-list` say it exactly. `node-runner set`
   applies new limits to the running container (`systemctl set-property --runtime`) and writes them to the unit for
-  the next start. Less memory waits until a running job has finished (unless `--now`): without swap, a job that
-  already uses more than the new limit is killed by the kernel. More memory and CPU changes apply at once; a running
-  job keeps the worker count it chose at its start. A copy is written to the container's own cgroup (`memory.max`,
+  the next start. Less memory waits until a running job has finished (unless `--now`; ADR-0005): without swap, a job
+  that already uses more than the new limit is killed by the kernel. More memory and CPU changes apply at once; a
+  running job keeps the worker count it chose at its start. A copy is written to the container's own cgroup (`memory.max`,
   `cpu.max`), where jobs can read it to size their test workers.
-- **Restarts.** A runner that exits with an error restarts the container (Restart=on-failure); one that GitHub removed
-  stays stopped. Stopping the service lets the runners finish cleanly (`--kill-signal=SIGRTMIN+3`: the stub sends
-  SIGTERM, then SIGHUP). `pause`, `set` and `upgrade` wait for a running job unless `--now` is given.
+- **Restarts.** A runner that exits with an error restarts the container (Restart=on-failure), once the other runners
+  have finished their jobs; one that GitHub removed stays stopped. Stopping the service stops the runners' listeners
+  (`--kill-signal=SIGRTMIN+3`: the stub sends SIGTERM, then SIGHUP, and the start script passes SIGTERM to each
+  `Runner.Listener`). The commands that stop the runners first stop them from taking jobs and let a running job
+  finish, unless `--now` is given (ADR-0005).
 - **Job hooks.** Before and after each job, hooks record the job's CPU time and the installers it built in
   `_history/jobs.jsonl` and empty its checkout; `status` summarises them.
 

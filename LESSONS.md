@@ -70,6 +70,14 @@ fields with `os_release KEY`.
 **Associative array keys use `_`: shfmt rewrites `OPT[cpu-list]` to `OPT[cpu - list]`, an arithmetic subscript.**
 - 2026-12-22: every `--token-stdin` and `--cpu-list` lookup read an empty value after formatting. Seen 1×.
 
+**A background job of a non-interactive shell ignores SIGINT: stop it with SIGTERM.** bash sets SIGINT and SIGQUIT to
+ignored for asynchronous commands when job control is off, so the runners the start script starts would never see
+an interrupt.
+- 2026-12-22: found while choosing the signal for the drain. Seen 1×.
+
+**`wait -n -p VAR` interrupted by a trapped signal returns with VAR unset: test it before use under `set -u`.**
+- 2026-12-22: "ended: unbound variable" in the first local run of the drain's start script. Seen 1×.
+
 **`nsenter` does not move a process into the target's cgroup.** A probe entered with nsenter alone saw the
 machine's CPUs, not the container's; write its PID to the container's `cgroup.procs` first.
 - 2026-12-22. Seen 1×.
@@ -82,6 +90,27 @@ machine's CPUs, not the container's; write its PID to the container's `cgroup.pr
 
 **`config.sh` takes the token from `ACTIONS_RUNNER_INPUT_TOKEN`.** That keeps it off the command line.
 - 2026-12-22: verified with a fake token, which reached GitHub's API (404). Seen 1×.
+
+**Waiting until a runner is idle never ends on a busy repository: stop it from taking jobs first, then wait for the
+running one.** A runner takes the next queued job as soon as its worker exits.
+- 2026-12-22: `unregister` on the first owner's machine waited through two jobs, until the person used `--now`.
+  Seen 1×.
+
+**Send stop signals to `Runner.Listener`, not to `run.sh`.** `run.sh` forwards none; the listener was killed at the
+service's stop timeout, GitHub kept its job "in progress" until the lease ran out (about 10 minutes), and deleting
+the runner failed meanwhile ("Sorry, there was a problem deleting your runner").
+- 2026-12-22: the rename on the first owner's machine; `run.sh` and `run-helper.sh` read in the runner's source.
+  Seen 1×.
+
+**Do not drain a runner with `run.sh --once`.** Its maintainers call it racy: a job can be handed to a runner that is
+exiting, and fails about 10 minutes later as lost.
+- 2026-12-22: actions/runner#510 and #4703; in Runner.cs a `--once` runner skips further job messages without
+  acknowledging them. Seen 1×.
+
+**A listener stopped between the worker's `Job result after all job steps finish` and its report leaves the job's
+result as it is and gets no new job.** The worker reports the result itself; the listener's last status was Busy.
+- 2026-12-22: read in JobRunner.cs, JobDispatcher.cs and BrokerMessageListener.cs (v2.339.1); the drain (ADR-0005)
+  relies on it. Not yet seen on a real runner. Seen 1×.
 
 ## Installing and updating
 
