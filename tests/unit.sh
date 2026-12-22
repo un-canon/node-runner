@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Unit tests for node-runner's pure helpers. Needs only bash and coreutils; runs anywhere, without root.
+# The variables set here are read by the node-runner functions under test.
+# shellcheck disable=SC2034
+set -uo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+NODE_RUNNER_LIB=1
+# shellcheck source=../node-runner
+. "$here/../node-runner"
+set +e
+
+failed=0 passed=0
+it() { current=$1; }
+eq() {
+  if [[ $1 == "$2" ]]; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+    printf 'FAIL  %s\n      expected: %q\n      got:      %q\n' "$current" "$2" "$1"
+  fi
+}
+ok() { if "$@"; then eq yes yes; else eq "no ($*)" yes; fi; }
+no() { if "$@"; then eq "yes ($*)" no; else eq no no; fi; }
+
+# A 16-core, 32-thread processor as Linux numbers it: core N has CPUs N and N+16
+siblings16=$(for c in $(seq 0 15); do
+  printf '%s,%s\n%s,%s\n' "$c" $((c + 16)) "$c" $((c + 16))
+done)
+# A 4-thread virtual machine with 2 cores (0-1, 2-3), and one without SMT
+siblings_vm=$'0-1\n0-1\n2-3\n2-3'
+siblings_flat=$'0\n1\n2\n3'
+
+it "a URL of a repository or an organization is accepted, anything else is not"
+ok valid_url https://github.com/owner/repo
+ok valid_url https://github.com/an-org
+ok valid_url https://ghe.example.com/owner/repo.name
+no valid_url http://github.com/owner/repo
+no valid_url https://github.com/owner/repo/extra
+no valid_url 'https://github.com/owner/repo;rm -rf /'
+no valid_url "https://github.com/owner/re'po"
+
+it "a registration is named after its URL in lowercase"
+eq "$(instance_of https://github.com/Owner/My.Repo)" owner-my-repo
+eq "$(instance_of https://github.com/an-org)" an-org
+
+it "the runner is named after the machine and ends in -node"
+eq "$(runner_name Build_Box.local)" build-box-local-node
+eq "$(runner_name '')" linux-node
+
+it "labels are comma separated words; empty is fine"
+ok valid_labels ''
+ok valid_labels heavy
+ok valid_labels heavy,linux-x64.big
+no valid_labels 'heavy, big'
+no valid_labels 'a,,b'
+no valid_labels "heavy'"
+
+it "a token is letters and digits only, so it can never break out of the script that carries it"
+ok valid_token AABBCCDDEEFFGGHHIIJJKKLLMM123
+no valid_token short
+no valid_token "AABBCCDDEEFFGGHHIIJJ'; touch /x"
+no valid_token 'AABBCCDDEEFFGGHHIIJJ KKLL'
+
+it "CPU lists expand and compress"
+eq "$(expand_cpus 0-2,5,7-8 | tr '\n' ' ')" '0 1 2 5 7 8 '
+eq "$(printf '%s\n' 0 1 2 5 7 8 | compress_cpus)" 0-2,5,7-8
+eq "$(printf '%s\n' 3 | compress_cpus)" 3
+no expand_cpus 3-1
+no expand_cpus a
+eq "$(count_cpus 0-3,8)" 5
+
+it "cores are listed highest first, with their online CPUs"
+eq "$(cores_desc 0-31 "$siblings16" | head -n 2 | tr '\n' '|')" '15 31|14 30|'
+eq "$(cores_desc 0-31 "$siblings16" | wc -l | tr -d ' ')" 16
+eq "$(cores_desc 0-3 "$siblings_vm" | tr '\n' '|')" '2 3|0 1|'
+eq "$(cores_desc 0-2 "$siblings_vm" | tr '\n' '|')" '2|0 1|'
+
+it "8 CPUs on a 16-core, 32-thread machine are 4 whole cores, the highest ones"
+eq "$(pick_cpus 8 0-31 "$siblings16")" 12-15,28-31
+eq "$(cores_in 12-15,28-31 0-31 "$siblings16")" 4
+
+it "8 cores on the same machine are its upper 8 cores with both threads"
+eq "$(pick_cores 8 0-31 "$siblings16")" 8-15,24-31
+eq "$(count_cpus "$(pick_cores 8 0-31 "$siblings16")")" 16
+
+it "an odd number of CPUs takes whole cores, then one thread of the next"
+eq "$(pick_cpus 3 0-31 "$siblings16")" 14-15,31
+eq "$(pick_cpus 3 0-3 "$siblings_vm")" 0,2-3
+
+it "without SMT, CPUs are taken from the top"
+eq "$(pick_cpus 2 0-3 "$siblings_flat")" 2-3
+eq "$(pick_cores 1 0-3 "$siblings_flat")" 3
+
+it "asking for more CPUs or cores than there are fails"
+no pick_cpus 33 0-31 "$siblings16"
+no pick_cores 17 0-31 "$siblings16"
+
+it "a proxy URL splits into host and port"
+eq "$(proxy_endpoint http://127.0.0.1:7890)" '127.0.0.1 7890'
+eq "$(proxy_endpoint http://user:pw@proxy.example.com:3128/)" 'proxy.example.com 3128'
+eq "$(proxy_endpoint https://proxy.example.com)" 'proxy.example.com 443'
+eq "$(proxy_endpoint 'http://[::1]:8080')" '::1 8080'
+no proxy_endpoint socks5://127.0.0.1:1080
+ok is_loopback 127.0.0.1
+ok is_loopback localhost
+no is_loopback 10.0.0.1
+
+it "allow entries are address:port with a literal address"
+ok valid_allow 10.0.0.5:3142
+ok valid_allow '[fd00::5]:3142'
+no valid_allow cache.example.com:3142
+no valid_allow 10.0.0.5
+
+it "the egress rules let jobs reach DNS, allowed endpoints and the internet, and reject the rest"
+rules=$(nft_rules $'192.0.2.10\n2001:db8::10\n' '10.0.0.5:3142 [fd00::5]:3142')
+eq "$(grep -c 'ip daddr 169.254.1.1 meta l4proto { tcp, udp } th dport 53 accept' <<<"$rules")" 1
+eq "$(grep -c 'ip daddr 10.0.0.5 tcp dport 3142 accept' <<<"$rules")" 1
+eq "$(grep -c 'ip6 daddr fd00::5 tcp dport 3142 accept' <<<"$rules")" 1
+eq "$(grep -c '192.168.0.0/16' <<<"$rules")" 1
+eq "$(grep -c '169.254.0.0/16' <<<"$rules")" 1
+eq "$(grep -c ', 192.0.2.10 }' <<<"$rules")" 1
+eq "$(grep -c ', 2001:db8::10 }' <<<"$rules")" 1
+# allowed endpoints and DNS come before the rejections
+eq "$(grep -n 'accept\|reject' <<<"$rules" | awk -F: '/reject/ { r = r ? r : $1 } /dport/ { a = $1 } END { print (a + 0 < r + 0) }')" 1
+eq "$(grep -c 'policy drop' <<<"$rules")" 1
+
+it "the mirror comes from the machine's apt sources, deb822 or one-line"
+tmp=$(mktemp -d)
+cat >"$tmp/ubuntu.sources" <<'EOF'
+# a comment
+Types: deb
+URIs: http://mirrors.example.com/ubuntu/
+Suites: noble noble-updates noble-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: http://security.example.com/ubuntu/
+Suites: noble-security
+Components: main restricted universe multiverse
+EOF
+eq "$(mirrors_from_sources "$tmp/ubuntu.sources" noble)" 'http://mirrors.example.com/ubuntu/ http://security.example.com/ubuntu/'
+cat >"$tmp/sources.list" <<'EOF'
+deb [arch=amd64] http://mirror.example.org/ubuntu noble main universe
+deb http://mirror.example.org/ubuntu noble-security main
+EOF
+eq "$(mirrors_from_sources "$tmp/sources.list" noble)" 'http://mirror.example.org/ubuntu http://mirror.example.org/ubuntu'
+eq "$(mirrors_from_sources "$tmp/sources.list" jammy)" ''
+
+it "configuration files are read without being evaluated"
+printf 'CPUS=4\nPROXY=$(touch %s/pwned)\nnot a line\n' "$tmp" >"$tmp/node.conf"
+conf_read "$tmp/node.conf"
+eq "${CFG[CPUS]}" 4
+eq "${CFG[PROXY]}" "\$(touch $tmp/pwned)"
+no test -e "$tmp/pwned"
+CFG=([CPUS]=2 [MEMORY_GB]=8)
+conf_write "$tmp/out.conf" CPUS MEMORY_GB PROXY
+eq "$(cat "$tmp/out.conf")" $'CPUS=2\nMEMORY_GB=8\nPROXY='
+
+it "options with '-' are stored under '_', and --key=value works"
+OPT=() POSITIONAL=()
+parse_options --cpu-list=2-3 --token-stdin --cores 4 -y unregister-me
+eq "${OPT[cpu_list]}" 2-3
+eq "${OPT[token_stdin]}" 1
+eq "${OPT[cores]}" 4
+eq "${OPT[yes]}" 1
+eq "${POSITIONAL[0]}" unregister-me
+
+it "a token on the command line is refused"
+eq "$( (parse_options --token ABC) 2>&1)" "$(printf '%serror:%s the token is never taken from the command line (it would stay in your shell history); you will be asked for it, or use --token-stdin' "$RED" "$RESET")"
+
+it "the registration script passes the token in the environment only, never as an argument"
+declare -A NODE=([PROXY]='' [MIRROR]=x)
+ARCH=x64
+script=$(register_script example-repo https://github.com/example/repo box-node heavy '' AABBCCDDEEFFGGHHIIJJKKLLMM123)
+eq "$(grep -c "^export ACTIONS_RUNNER_INPUT_TOKEN='AABBCCDDEEFFGGHHIIJJKKLLMM123'$" <<<"$script")" 1
+eq "$(grep -c 'AABBCCDDEEFFGGHHIIJJKKLLMM123' <<<"$script")" 1
+eq "$(grep -c '^unset ACTIONS_RUNNER_INPUT_TOKEN$' <<<"$script")" 1
+eq "$(grep -c -- "--labels 'heavy'" <<<"$script")" 1
+
+it "the setup script is valid bash, and so are the scripts it writes"
+NODE=([MIRROR]=http://mirrors.example.com/ubuntu/ [SECURITY_MIRROR]=http://security.example.com/ubuntu/ [PACKAGES]=ci [EXTRA_PACKAGES]='')
+ok bash -n <(setup_script)
+ok bash -n <(start_script)
+ok sh -n <(job_started_hook)
+ok sh -n <(job_completed_hook)
+
+rm -rf "$tmp"
+printf '%s passed, %s failed\n' "$passed" "$failed"
+((failed == 0))

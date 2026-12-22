@@ -1,0 +1,1382 @@
+#!/usr/bin/env bash
+# node-runner: a self-hosted GitHub Actions runner in its own Ubuntu container, for a Ubuntu 24.04 machine.
+#
+# The machine's owner decides how many CPUs and how much memory jobs get. Jobs run as an unprivileged user inside a
+# container built for them: they see none of the machine's files, cannot become root, and reach only the public
+# internet, never the machine itself, its local network or cloud metadata addresses. The repository's registration
+# token is used once and never stored.
+#
+# Documentation, source and licence (MIT): https://github.com/un-canon/node-runner
+set -Eeuo pipefail
+shopt -s nullglob
+
+readonly VERSION=0.1.0
+# Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
+readonly UPKEEP=1
+
+readonly MACHINE=node-runner
+readonly UNIT=node-runner.service
+readonly UNIT_FILE=/etc/systemd/system/$UNIT
+readonly STATE_DIR=/var/lib/node-runner
+readonly ROOTFS=$STATE_DIR/rootfs
+readonly CONF_DIR=/etc/node-runner
+readonly CONF=$CONF_DIR/node.conf
+readonly RUNNERS_DIR=$CONF_DIR/runners
+readonly RUN_DIR=/run/node-runner
+readonly BIN=/usr/local/sbin/node-runner
+readonly LIB=/usr/local/lib/node-runner
+# Inside the container: the runner user and where runners live
+readonly RUNNER_USER=runner
+readonly RUNNER_UID=1001
+readonly RUNNERS_HOME=/opt/actions-runner
+# The address jobs use as their DNS server; pasta answers it with the machine's own resolver
+readonly DNS_ADDR=169.254.1.1
+
+# The GitHub Actions runner installed in a new registration. It updates itself afterwards, as GitHub requires.
+readonly RUNNER_VERSION=2.339.1
+declare -rA RUNNER_SHA256=(
+  [x64]=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
+  [arm64]=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0
+)
+
+# Addresses jobs may never reach: private, shared, link-local (cloud metadata), loopback, documentation, benchmark,
+# multicast and reserved ranges. The machine's own addresses are added when the container starts.
+readonly BLOCKED4='0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3'
+readonly BLOCKED6='::/127, ::ffff:0:0/96, 64:ff9b:1::/48, 100::/64, 2001:db8::/32, fc00::/7, fe80::/10, ff00::/8'
+
+# Packages in the container. "base" is what the runner and its setup need; "ci" adds what common CI jobs expect from
+# GitHub's own Ubuntu image and cannot install without root: compilers, Java, Chromium's libraries and fonts for
+# Playwright, and the tools that cross-compile Windows installers (NSIS, LLVM, clang).
+readonly PACKAGES_BASE='ca-certificates curl git git-lfs unzip zip xz-utils zstd jq tar gzip bzip2 iproute2 procps file less openssh-client tzdata locales'
+readonly PACKAGES_CI='build-essential pkg-config cmake python3 default-jre-headless nsis lld llvm clang xvfb libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf fonts-noto-cjk'
+
+# ---------------------------------------------------------------------------------------------------------------
+# Output
+
+if [[ -t 1 ]]; then BOLD=$'\e[1m' DIM=$'\e[2m' RED=$'\e[31m' GREEN=$'\e[32m' YELLOW=$'\e[33m' RESET=$'\e[0m'; else BOLD='' DIM='' RED='' GREEN='' YELLOW='' RESET=''; fi
+say() { printf '%s\n' "$*"; }
+step() { printf '\n%s==> %s%s\n' "$BOLD" "$*" "$RESET"; }
+note() { printf '%s%s%s\n' "$DIM" "$*" "$RESET"; }
+warn() { printf '%swarning:%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
+die() {
+  printf '%serror:%s %s\n' "$RED" "$RESET" "$*" >&2
+  exit 1
+}
+pass() { printf '  %sok%s    %s\n' "$GREEN" "$RESET" "$*"; }
+flunk() { printf '  %sFAIL%s  %s\n' "$RED" "$RESET" "$*"; }
+
+# ---------------------------------------------------------------------------------------------------------------
+# Pure helpers (no I/O; covered by tests/unit.sh)
+
+# A repository or organization URL: https://github.com/OWNER/REPO or https://github.com/ORG (GitHub Enterprise hosts too)
+valid_url() { [[ $1 =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$ ]]; }
+
+# The local name of a registration, from its URL: owner-repo (or org), lowercase
+instance_of() {
+  local path=${1#https://*/} name
+  name=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | sed -e 's/--*/-/g' -e 's/^-//' -e 's/-$//')
+  printf '%s' "${name:0:60}"
+}
+
+# The runner's name on GitHub: the machine's name, lowercase letters, digits and '-', ending in -node
+runner_name() {
+  local base
+  base=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | sed -e 's/--*/-/g' -e 's/^-//' -e 's/-$//')
+  base=${base:0:40}
+  printf '%s-node' "${base:-linux}"
+}
+
+valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
+# Comma-separated runner labels; empty is allowed (GitHub adds self-hosted, linux and the architecture itself)
+valid_labels() { [[ -z $1 || $1 =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]; }
+# Registration and removal tokens are short-lived and alphanumeric
+valid_token() { [[ $1 =~ ^[A-Za-z0-9]{20,200}$ ]]; }
+is_uint() { [[ $1 =~ ^[1-9][0-9]*$ ]]; }
+
+# Expands a CPU list such as "0-3,8,10-11" into one number per line
+expand_cpus() {
+  local part a b
+  local IFS=,
+  for part in $1; do
+    if [[ $part =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]}
+      ((a <= b)) || return 1
+      seq "$a" "$b"
+    elif [[ $part =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$part"
+    else
+      return 1
+    fi
+  done
+}
+
+# Compresses numbers (one per line, sorted) into a CPU list: 0 1 2 5 -> 0-2,5
+compress_cpus() {
+  awk 'NR == 1 { a = b = $1; next } $1 == b + 1 { b = $1; next } { printf "%s%s", sep, (a == b ? a : a "-" b); sep = ","; a = b = $1 } END { if (NR) printf "%s%s\n", sep, (a == b ? a : a "-" b) }'
+}
+
+count_cpus() { expand_cpus "$1" | wc -l | tr -d ' '; }
+
+# The machine's cores, highest first, as one line of space-separated online CPUs per core. $1: the online CPU list,
+# $2: each CPU's core siblings, one CPU list per line, as in /sys/devices/system/cpu/cpu*/topology/core_cpus_list
+# (duplicates are fine). A core's place is its lowest CPU, so on a machine whose core 15 has CPUs 15 and 31, that
+# core comes first, and CPU 0's core, which usually takes most interrupts, comes last.
+cores_desc() {
+  local online sib c line
+  online=" $(expand_cpus "$1" | tr '\n' ' ') "
+  while IFS= read -r sib; do
+    [[ -n $sib ]] || continue
+    line=''
+    for c in $(expand_cpus "$sib" | sort -n); do
+      [[ $online == *" $c "* ]] && line+="${line:+ }$c"
+    done
+    [[ -n $line ]] && printf '%s %s\n' "${line%% *}" "$line"
+  done <<<"$2" | sort -u | sort -k1,1nr | cut -d' ' -f2-
+}
+
+# N CPUs for jobs, whole cores first and the highest cores first, so that jobs and the machine's own programs share
+# as few cores as possible. Prints a CPU list. $1: N, $2 and $3: as for cores_desc.
+pick_cpus() {
+  local n=$1 got=0 line c picked=''
+  while IFS= read -r line; do
+    for c in $line; do
+      ((got < n)) || break 2
+      picked+="$c"$'\n'
+      got=$((got + 1))
+    done
+  done < <(cores_desc "$2" "$3")
+  ((got == n)) || return 1
+  printf '%s' "$picked" | sort -n | compress_cpus
+}
+
+# N whole cores (every CPU of each), highest first. Prints a CPU list. $1: N, $2 and $3: as for cores_desc.
+pick_cores() {
+  local n=$1 lines
+  lines=$(cores_desc "$2" "$3" | head -n "$n")
+  (($(printf '%s\n' "$lines" | grep -c .) == n)) || return 1
+  printf '%s\n' $lines | sort -n | compress_cpus
+}
+
+# How many cores the CPU list $1 touches. $2 and $3: as for cores_desc.
+cores_in() {
+  local list line c n=0
+  list=" $(expand_cpus "$1" | tr '\n' ' ') "
+  while IFS= read -r line; do
+    for c in $line; do
+      if [[ $list == *" $c "* ]]; then
+        n=$((n + 1))
+        break
+      fi
+    done
+  done < <(cores_desc "$2" "$3")
+  printf '%s\n' "$n"
+}
+
+# Splits an http(s) proxy URL into host and port: prints "HOST PORT"
+proxy_endpoint() {
+  local rest=${1#*://} hostport
+  [[ $1 =~ ^https?:// ]] || return 1
+  rest=${rest#*@}
+  hostport=${rest%%/*}
+  if [[ $hostport =~ ^\[([0-9A-Fa-f:.]+)\]:([0-9]+)$ ]]; then
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  elif [[ $hostport =~ ^([A-Za-z0-9.-]+):([0-9]+)$ ]]; then
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  elif [[ $hostport =~ ^([A-Za-z0-9.-]+)$ ]]; then
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "$([[ $1 == https://* ]] && echo 443 || echo 80)"
+  else
+    return 1
+  fi
+}
+
+is_loopback() { [[ $1 == localhost || $1 == ::1 || $1 =~ ^127\. ]]; }
+is_ipv4() { [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; }
+is_ipv6() { [[ $1 == *:* && $1 =~ ^[0-9A-Fa-f:.]+$ ]]; }
+
+# An allow entry: ADDRESS:PORT or [IPV6]:PORT, address literal only
+valid_allow() { [[ $1 =~ ^([0-9.]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$ ]]; }
+
+# The nftables rules for the container's network namespace. $1: the machine's own addresses (one per line), $2: allow
+# entries (space separated ADDRESS:PORT). Jobs reach loopback (their own), the DNS forwarder on port 53, the allowed
+# endpoints, and every public address; everything else is rejected, so a blocked connection fails at once.
+nft_rules() {
+  local own=$1 a host port v4='' v6='' allow=()
+  # read, not word-split: "[fd00::5]:3142" would otherwise be taken for a file pattern
+  read -ra allow <<<"$2"
+  while IFS= read -r a; do
+    [[ -n $a ]] || continue
+    if is_ipv4 "$a"; then v4+=", $a"; elif is_ipv6 "$a"; then v6+=", $a"; fi
+  done <<<"$own"
+  printf '%s\n' \
+    'table inet node_runner {}' \
+    'delete table inet node_runner' \
+    'table inet node_runner {' \
+    '  set blocked4 {' \
+    '    type ipv4_addr; flags interval; auto-merge;' \
+    "    elements = { $BLOCKED4$v4 }" \
+    '  }' \
+    '  set blocked6 {' \
+    '    type ipv6_addr; flags interval; auto-merge;' \
+    "    elements = { $BLOCKED6$v6 }" \
+    '  }' \
+    '  chain output {' \
+    '    type filter hook output priority filter; policy accept;' \
+    '    oifname "lo" accept' \
+    "    ip daddr $DNS_ADDR meta l4proto { tcp, udp } th dport 53 accept"
+  for a in "${allow[@]}"; do
+    port=${a##*:} host=${a%:*}
+    host=${host#[} host=${host%]}
+    if is_ipv4 "$host"; then
+      printf '    ip daddr %s tcp dport %s accept\n' "$host" "$port"
+    else
+      printf '    ip6 daddr %s tcp dport %s accept\n' "$host" "$port"
+    fi
+  done
+  printf '%s\n' \
+    '    ip daddr @blocked4 reject with icmpx admin-prohibited' \
+    '    ip6 daddr @blocked6 reject with icmpx admin-prohibited' \
+    '  }' \
+    '  chain input {' \
+    '    type filter hook input priority filter; policy drop;' \
+    '    iifname "lo" accept' \
+    '    ct state established,related accept' \
+    '    meta l4proto { icmp, ipv6-icmp } accept' \
+    '  }' \
+    '}'
+}
+
+# The mirror and security mirror in an apt sources file (deb822 or one-line format) for a suite, as "MIRROR SECURITY"
+mirrors_from_sources() {
+  local file=$1 suite=$2
+  awk -v suite="$suite" '
+    function done_stanza() {
+      if (types ~ /(^| )deb( |$)/ && uris != "") {
+        n = split(suites, s, " ")
+        for (i = 1; i <= n; i++) {
+          if (s[i] == suite && main == "") main = uris
+          if (s[i] == suite "-security" && sec == "") sec = uris
+        }
+      }
+      types = uris = suites = ""
+    }
+    /^[ \t]*#/ { next }
+    /^deb[ \t]/ {
+      # one-line format: deb [options] URI SUITE COMPONENTS
+      line = $0; sub(/\[[^]]*\][ \t]*/, "", line); split(line, f, /[ \t]+/)
+      if (f[3] == suite && main == "") main = f[2]
+      if (f[3] == suite "-security" && sec == "") sec = f[2]
+      next
+    }
+    /^[ \t]*$/ { done_stanza(); next }
+    /^Types:/ { types = $0; sub(/^Types:[ \t]*/, "", types) }
+    /^URIs:/ { uris = $2 }
+    /^Suites:/ { suites = $0; sub(/^Suites:[ \t]*/, "", suites) }
+    END { done_stanza(); if (main != "") print main, (sec != "" ? sec : main) }
+  ' "$file"
+}
+
+# Gigabytes as bytes
+gb_bytes() { printf '%s\n' $(($1 * 1024 * 1024 * 1024)); }
+
+# ---------------------------------------------------------------------------------------------------------------
+# Configuration (/etc/node-runner/node.conf and one file per registration in /etc/node-runner/runners/). Plain
+# KEY=VALUE lines, read without evaluating them. Nothing secret is ever written here.
+
+declare -A CFG=()
+
+conf_read() {
+  local file=$1 key value
+  CFG=()
+  [[ -f $file ]] || return 1
+  while IFS='=' read -r key value; do
+    [[ $key =~ ^[A-Z_]+$ ]] || continue
+    CFG[$key]=$value
+  done <"$file"
+}
+
+conf_write() {
+  local file=$1 key tmp
+  shift
+  tmp=$(mktemp "$file.XXXXXX")
+  for key in "$@"; do printf '%s=%s\n' "$key" "${CFG[$key]-}" >>"$tmp"; done
+  chmod 644 "$tmp"
+  mv "$tmp" "$file"
+}
+
+readonly NODE_KEYS=(CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW MIRROR SECURITY_MIRROR PACKAGES EXTRA_PACKAGES UPKEEP INSTALLED)
+readonly RUNNER_KEYS=(URL NAME LABELS GROUP REGISTERED)
+
+load_node() {
+  conf_read "$CONF" || die "node-runner is not installed here (no $CONF); start with: sudo node-runner install"
+  declare -gA NODE=()
+  local k
+  for k in "${!CFG[@]}"; do NODE[$k]=${CFG[$k]}; done
+}
+
+save_node() {
+  local k
+  CFG=()
+  for k in "${!NODE[@]}"; do CFG[$k]=${NODE[$k]}; done
+  mkdir -p "$CONF_DIR"
+  conf_write "$CONF" "${NODE_KEYS[@]}"
+}
+
+# "CPUs 12-15,28-31 (8 CPUs on 4 cores) and 16 GB of memory"
+limits_text() {
+  local cores=${NODE[CORES]-}
+  printf 'CPUs %s (%s CPUs%s) and %s GB of memory' "${NODE[CPU_LIST]}" "${NODE[CPUS]}" "${cores:+ on $cores cores}" "${NODE[MEMORY_GB]}"
+}
+
+instances() {
+  local f
+  for f in "$RUNNERS_DIR"/*.conf; do
+    f=${f##*/}
+    printf '%s\n' "${f%.conf}"
+  done
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The machine
+
+preflight() {
+  [[ $EUID -eq 0 ]] || die "run this as root: sudo $0 ${ARGS[*]-}"
+  [[ -r /etc/os-release ]] || die "cannot tell which system this is (no /etc/os-release)"
+  local id version pretty
+  id=$(os_release ID)
+  version=$(os_release VERSION_ID)
+  pretty=$(os_release PRETTY_NAME)
+  version=${version:-0} pretty=${pretty:-unknown}
+  [[ $id == ubuntu ]] || die "node-runner supports Ubuntu 24.04 or later; this machine runs $pretty"
+  [[ $(printf '%s\n%s\n' 24.04 "$version" | sort -V | head -n 1) == 24.04 ]] || die "node-runner needs Ubuntu 24.04 or later; this machine runs $pretty"
+  [[ -d /run/systemd/system ]] || die "systemd is not this machine's init system"
+  [[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]] || die "the container needs the unified cgroup hierarchy (cgroup v2), Ubuntu's default"
+  case $(uname -m) in
+    x86_64) ARCH=x64 ;;
+    aarch64) ARCH=arm64 ;;
+    *) die "unsupported processor architecture: $(uname -m) (x86_64 and aarch64 are supported)" ;;
+  esac
+  local virt
+  virt=$(systemd-detect-virt --container 2>/dev/null || true)
+  [[ -z $virt || $virt == none ]] || die "this machine is itself a container ($virt); install node-runner on the host or in a full virtual machine"
+}
+
+# A field of /etc/os-release, read rather than sourced (its VERSION would clash with ours)
+os_release() { sed -n "s/^$1=//p" /etc/os-release | sed -e 's/^"//' -e 's/"$//' | head -n 1; }
+
+online_cpus() { cat /sys/devices/system/cpu/online; }
+# Each online CPU's core siblings, one CPU list per line
+core_siblings() {
+  local c t
+  for c in $(expand_cpus "$(online_cpus)"); do
+    t=/sys/devices/system/cpu/cpu$c/topology
+    if [[ -r $t/core_cpus_list ]]; then
+      cat "$t/core_cpus_list"
+    elif [[ -r $t/thread_siblings_list ]]; then
+      cat "$t/thread_siblings_list"
+    else
+      printf '%s\n' "$c"
+    fi
+  done
+}
+# The machine's memory in GB, rounded up (the kernel reports a little less than what is installed)
+memory_gb() { awk '/^MemTotal:/ { gb = $2 / 1048576; printf "%d\n", (gb == int(gb) ? gb : int(gb) + 1) }' /proc/meminfo; }
+
+host_packages() {
+  local need=() p
+  for p in systemd-container passt nftables debootstrap iproute2; do
+    dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || need+=("$p")
+  done
+  ((${#need[@]})) || return 0
+  step "Installing on this machine: ${need[*]}"
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${need[@]}" ||
+    die "could not install ${need[*]} (passt is in Ubuntu's universe component; is it enabled in /etc/apt/sources.list.d/ubuntu.sources?)"
+}
+
+# The machine's own global addresses (the container must not reach services on them)
+own_addresses() {
+  ip -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }'
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Prompts (read from the terminal, so `curl ... | sudo bash` works too)
+
+TTY=''
+open_tty() {
+  [[ -n $TTY ]] && return 0
+  if [[ ${OPT[yes]-} != 1 ]] && { exec 3<>/dev/tty; } 2>/dev/null; then TTY=1; else TTY=0; fi
+}
+
+# ask VAR "question" "default": a line from the terminal, or the default when there is none
+ask() {
+  local __var=$1 question=$2 default=${3-} answer=''
+  open_tty
+  if [[ $TTY == 1 ]]; then
+    printf '%s%s%s%s: ' "$BOLD" "$question" "$RESET" "${default:+ [$default]}" >&3
+    IFS= read -r answer <&3 || true
+  fi
+  printf -v "$__var" '%s' "${answer:-$default}"
+}
+
+# The registration token: from standard input with --token-stdin, else typed (not echoed)
+read_token() {
+  local __var=$1 what=$2 token=''
+  if [[ ${OPT[token_stdin]-} == 1 ]]; then
+    IFS= read -r token || true
+  else
+    open_tty
+    [[ $TTY == 1 ]] || die "no terminal to ask for the $what token; pass it on standard input with --token-stdin"
+    printf '%s%s token%s (input hidden): ' "$BOLD" "$what" "$RESET" >&3
+    IFS= read -rs token <&3 || true
+    printf '\n' >&3
+  fi
+  token=${token//[[:space:]]/}
+  valid_token "$token" || die "that does not look like a $what token (letters and digits, from the repository's Settings > Actions > Runners page)"
+  printf -v "$__var" '%s' "$token"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The container
+
+# Runs a script (on standard input) as root inside the stopped container, on the machine's own network. Used for
+# setup and upkeep only; jobs never run this way.
+container_root() {
+  local extra=()
+  [[ -n ${RUNNER_TARBALL-} ]] && extra+=(--bind-ro="$RUNNER_TARBALL:/run/node-runner-runner.tgz")
+  SYSTEMD_NSPAWN_TMPFS_TMP=0 systemd-nspawn --quiet --register=no --directory="$ROOTFS" \
+    --private-users=pick --private-users-ownership=auto --resolv-conf=bind-host --timezone=off \
+    --setenv=DEBIAN_FRONTEND=noninteractive --setenv=LC_ALL=C.UTF-8 "${extra[@]}" --pipe /bin/bash -s
+}
+
+build_rootfs() {
+  [[ -x $ROOTFS/usr/bin/bash ]] && return 0
+  local partial=$STATE_DIR/rootfs.partial
+  step "Building the container's Ubuntu 24.04 (debootstrap from ${NODE[MIRROR]})"
+  rm -rf --one-file-system "$partial"
+  mkdir -p "$partial"
+  debootstrap --variant=minbase --components=main,universe --include=ca-certificates,curl \
+    noble "$partial" "${NODE[MIRROR]}" || die "debootstrap failed; check the mirror (--mirror URL)"
+  mv "$partial" "$ROOTFS"
+}
+
+container_leader() { machinectl show "$MACHINE" --property=Leader --value 2>/dev/null; }
+
+unit_cgroup() { systemctl show "$UNIT" --property=ControlGroup --value 2>/dev/null; }
+
+# Whether a job is running: a Runner.Worker process in the container
+busy() {
+  local cg f pid
+  cg=$(unit_cgroup)
+  [[ -n $cg && -d /sys/fs/cgroup$cg ]] || return 1
+  while IFS= read -r f; do
+    while IFS= read -r pid; do
+      [[ $(cat "/proc/$pid/comm" 2>/dev/null) == Runner.Worker ]] && return 0
+    done <"$f"
+  done < <(find "/sys/fs/cgroup$cg" -name cgroup.procs)
+  return 1
+}
+
+# Waits until no job runs, unless --now was given
+wait_idle() {
+  [[ ${OPT[now]-} == 1 ]] && return 0
+  systemctl is-active --quiet "$UNIT" || return 0
+  if busy; then
+    say "A job is running; waiting for it to finish (Ctrl+C to stop waiting, or pass --now to stop it)."
+    while busy; do sleep 10; done
+  fi
+}
+
+write_unit() {
+  local cpus=${NODE[CPU_LIST]} mem=${NODE[MEMORY_GB]}
+  mkdir -p "$LIB"
+  printf 'nameserver %s\noptions edns0 trust-ad\n' "$DNS_ADDR" >"$STATE_DIR/resolv.conf"
+  cat >"$UNIT_FILE" <<UNIT
+# Written by node-runner $VERSION (https://github.com/un-canon/node-runner); change it with \`node-runner set\`.
+[Unit]
+Description=node-runner: GitHub Actions runner container
+Documentation=https://github.com/un-canon/node-runner
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=$STATE_DIR
+
+[Service]
+# The container runs only the runners, as the unprivileged user $RUNNER_USER: no init, no capabilities, no new
+# privileges, a user namespace, and a network namespace of its own that the host connects (ExecStartPost)
+Environment=SYSTEMD_NSPAWN_TMPFS_TMP=0
+ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --register=yes --machine=$MACHINE --directory=$ROOTFS \\
+  --private-users=pick --private-users-ownership=auto --private-network --resolv-conf=off --timezone=off \\
+  --link-journal=no --bind-ro=$STATE_DIR/resolv.conf:/etc/resolv.conf --as-pid2 --kill-signal=SIGRTMIN+3 \\
+  --user=$RUNNER_USER --chdir=/home/$RUNNER_USER --no-new-privileges=yes --drop-capability=all --console=pipe \\
+  $LIB/start
+# egress rules first, then the network (pasta); the runners wait for it
+ExecStartPost=$BIN _attach
+Type=notify
+KillMode=mixed
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=15
+RestartForceExitStatus=133
+SuccessExitStatus=133
+Slice=machine.slice
+Delegate=yes
+DelegateSubgroup=supervisor
+TasksMax=16384
+DevicePolicy=closed
+DeviceAllow=char-pts rw
+# Limits chosen by the machine's owner: jobs see these CPUs (nproc) and this much memory
+AllowedCPUs=$cpus
+MemoryMax=${mem}G
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+}
+
+# Applies the limits to the running container: systemd's for the unit, and a copy in the container's own cgroup so
+# jobs can read them (/sys/fs/cgroup/memory.max, cpu.max; for example to size their test workers)
+apply_limits() {
+  local cpus=${NODE[CPU_LIST]} mem=${NODE[MEMORY_GB]} leader cg n
+  systemctl set-property --runtime "$UNIT" "AllowedCPUs=$cpus" "MemoryMax=${mem}G" MemorySwapMax=0 >/dev/null 2>&1 || true
+  leader=$(container_leader) || return 0
+  [[ -n $leader ]] || return 0
+  cg=$(sed -n 's/^0:://p' "/proc/$leader/cgroup" 2>/dev/null) || return 0
+  [[ -n $cg && -d /sys/fs/cgroup$cg ]] || return 0
+  n=$(count_cpus "$cpus")
+  [[ -w /sys/fs/cgroup$cg/memory.max ]] && gb_bytes "$mem" >"/sys/fs/cgroup$cg/memory.max"
+  [[ -w /sys/fs/cgroup$cg/cpu.max ]] && printf '%s 100000\n' $((n * 100000)) >"/sys/fs/cgroup$cg/cpu.max"
+  return 0
+}
+
+# ExecStartPost: connects the started container to the network, rules first
+cmd_attach() {
+  load_node
+  local leader='' i tcp_ns=none proxy_host proxy_port old
+  for ((i = 0; i < 50; i++)); do
+    leader=$(container_leader || true)
+    [[ -n $leader ]] && break
+    sleep 0.2
+  done
+  [[ -n $leader ]] || die "the container did not register with systemd-machined"
+  if [[ -n ${NODE[PROXY]} ]]; then
+    read -r proxy_host proxy_port < <(proxy_endpoint "${NODE[PROXY]}")
+    is_loopback "$proxy_host" && tcp_ns=$proxy_port
+  fi
+  nft_rules "$(own_addresses)" "$(allow_list)" | nsenter --target "$leader" --net nft -f - ||
+    die "could not load the egress rules into the container's network namespace"
+  mkdir -p "$RUN_DIR"
+  # a pasta left from the container's last start (it serves a namespace that is gone)
+  old=$(cat "$RUN_DIR/pasta.pid" 2>/dev/null || true)
+  if [[ $old =~ ^[0-9]+$ && $(cat "/proc/$old/comm" 2>/dev/null) == pasta* ]]; then kill "$old" 2>/dev/null || true; fi
+  rm -f "$RUN_DIR/pasta.pid"
+  # pasta joins the namespace as root, then drops its privileges and sandboxes itself. No port is forwarded into
+  # the container (-t, -u) and none out of it to this machine's loopback (-T, -U), except a local proxy's port.
+  pasta --config-net --quiet --runas 0:0 --no-map-gw -t none -u none -T "$tcp_ns" -U none \
+    --dns-forward "$DNS_ADDR" --netns "/proc/$leader/ns/net" -P "$RUN_DIR/pasta.pid" ||
+    die "pasta could not connect the container to the network"
+  apply_limits
+  for ((i = 0; i < 30; i++)); do
+    if nsenter --target "$leader" --net ip route show default 2>/dev/null | grep -q . ||
+      nsenter --target "$leader" --net ip -6 route show default 2>/dev/null | grep -q .; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  die "the container has no route out after pasta started"
+}
+
+# Endpoints jobs may reach although they are private: --allow entries and a proxy on the local network
+allow_list() {
+  local out=${NODE[ALLOW]-} host port
+  if [[ -n ${NODE[PROXY]-} ]]; then
+    read -r host port < <(proxy_endpoint "${NODE[PROXY]}")
+    if ! is_loopback "$host" && { is_ipv4 "$host" || is_ipv6 "$host"; }; then
+      if is_ipv6 "$host"; then out+=" [$host]:$port"; else out+=" $host:$port"; fi
+    fi
+  fi
+  printf '%s\n' "$out"
+}
+
+# What every container gets, as root inside: apt sources, packages, the runner user, the start script and job hooks.
+# Idempotent; `upgrade` runs it again.
+setup_script() {
+  local packages=$PACKAGES_BASE
+  [[ ${NODE[PACKAGES]} == ci ]] && packages+=" $PACKAGES_CI"
+  [[ -n ${NODE[EXTRA_PACKAGES]-} ]] && packages+=" ${NODE[EXTRA_PACKAGES]}"
+  cat <<SCRIPT
+set -euo pipefail
+echo '--> apt sources: ${NODE[MIRROR]}'
+rm -f /etc/apt/sources.list
+cat > /etc/apt/sources.list.d/ubuntu.sources <<'SOURCES'
+Types: deb
+URIs: ${NODE[MIRROR]}
+Suites: noble noble-updates noble-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: ${NODE[SECURITY_MIRROR]}
+Suites: noble-security
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+SOURCES
+echo '--> packages (this takes a while the first time)'
+apt-get update -qq
+apt-get -y -qq -o Dpkg::Options::=--force-confold full-upgrade >/dev/null
+apt-get -y -qq -o Dpkg::Options::=--force-confold install --no-install-recommends $packages >/dev/null
+# jobs never get root: no sudo in the container
+if dpkg-query -W -f '\${Status}' sudo 2>/dev/null | grep -q 'install ok installed'; then apt-get -y -qq purge sudo >/dev/null; fi
+apt-get -y -qq clean
+locale-gen C.UTF-8 >/dev/null 2>&1 || true
+echo '--> user $RUNNER_USER (uid $RUNNER_UID, no sudo)'
+getent group $RUNNER_USER >/dev/null || groupadd --gid $RUNNER_UID $RUNNER_USER
+getent passwd $RUNNER_USER >/dev/null || useradd --uid $RUNNER_UID --gid $RUNNER_UID --create-home --shell /bin/bash $RUNNER_USER
+for g in sudo adm admin wheel; do gpasswd -d $RUNNER_USER "\$g" >/dev/null 2>&1 || true; done
+grep -q '^127.0.1.1' /etc/hosts 2>/dev/null || printf '127.0.0.1 localhost\n127.0.1.1 $MACHINE\n::1 localhost ip6-localhost ip6-loopback\n' >> /etc/hosts
+mkdir -p $RUNNERS_HOME $LIB
+echo '--> start script and job hooks'
+cat > $LIB/start <<'START'
+$(start_script)
+START
+cat > $LIB/job-started.sh <<'HOOK'
+$(job_started_hook)
+HOOK
+cat > $LIB/job-completed.sh <<'HOOK'
+$(job_completed_hook)
+HOOK
+chmod 755 $LIB/start $LIB/job-started.sh $LIB/job-completed.sh
+echo $UPKEEP > $LIB/upkeep
+echo '--> container set up (upkeep $UPKEEP)'
+SCRIPT
+}
+
+# The container's payload, run as the runner user: waits until the host has connected the network (the egress rules
+# are loaded before the route exists), then runs every registered runner. A runner that fails restarts the container;
+# one that GitHub removed or stopped stays stopped.
+start_script() {
+  cat <<'EOF'
+#!/bin/bash
+set -u
+for i in $(seq 1 120); do
+  [ -n "$(ip route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ] && break
+  if [ "$i" = 120 ]; then echo 'node-runner: no network after 120 s'; exit 1; fi
+  sleep 1
+done
+# a fresh /tmp for each start of the container (it lives on disk, like on GitHub's runners)
+find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" -exec rm -rf {} + 2>/dev/null
+declare -A dirs=()
+pids=()
+stop() {
+  trap '' TERM HUP INT
+  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
+  wait
+  exit 0
+}
+trap stop TERM HUP INT
+for d in /opt/actions-runner/*/; do
+  [ -f "$d.runner" ] || continue
+  (cd "$d" && exec ./run.sh) &
+  pids+=("$!")
+  dirs[$!]=$d
+done
+if [ "${#pids[@]}" = 0 ]; then
+  echo 'node-runner: no runner is registered'
+  exit 0
+fi
+left=${#pids[@]}
+while [ "$left" -gt 0 ]; do
+  wait -n -p ended
+  code=$?
+  [ -n "${ended:-}" ] || continue
+  left=$((left - 1))
+  if [ "$code" != 0 ]; then
+    echo "node-runner: the runner in ${dirs[$ended]} exited with $code; restarting the container"
+    for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
+    wait
+    exit "$code"
+  fi
+  echo "node-runner: the runner in ${dirs[$ended]} stopped (GitHub removed it, or it was told to stop)"
+done
+echo 'node-runner: no runner is left running'
+exit 0
+EOF
+}
+
+# Before each job: notes the container's CPU clock, for job-completed.sh. A hook that failed would fail the job, so
+# it never does.
+job_started_hook() {
+  cat <<'EOF'
+#!/bin/sh
+# node-runner: notes the container's CPU clock before a job (see job-completed.sh); never fails the job
+{
+  dir="${RUNNER_WORKSPACE%%/_work/*}/_history"
+  mkdir -p "$dir" && sed -n 's/^usage_usec //p' /sys/fs/cgroup/cpu.stat > "$dir/cpu" && touch "$dir/started"
+} 2>/dev/null || true
+exit 0
+EOF
+}
+
+# After each job: appends the job's CPU time and the installers it built to _history/jobs.jsonl, then empties the
+# checkout so the next job starts clean. Tool caches in the runner's home are kept.
+job_completed_hook() {
+  cat <<'EOF'
+#!/bin/sh
+# node-runner: records the finished job's CPU time and the installers it built, then deletes its checkout; the record
+# never fails the job
+root="${RUNNER_WORKSPACE%%/_work/*}"
+dir="$root/_history"
+packages() {
+  [ -n "${GITHUB_WORKSPACE:-}" ] && [ -e "$dir/started" ] && cd "$GITHUB_WORKSPACE" || return 0
+  find . \( -name node_modules -o -name .git \) -prune -o -type f -newer "$dir/started" \( \
+    -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.flatpak' -o -name '*.snap' \
+    -o -name '*.msi' -o -name '*.msix' -o -iname '*setup*.exe' -o -iname '*installer*.exe' -o -path '*/bundle/*.exe' \
+    -o -name '*.dmg' -o -name '*.pkg' -o -name '*.apk' -o -name '*.aab' -o -name '*.ipa' \) -print | while IFS= read -r f; do
+    git ls-files --error-unmatch "$f" >/dev/null 2>&1 && continue
+    printf '%s\t%s\t%s\n' "$(sha256sum < "$f" | cut -c1-64)" "$(stat -c %s "$f")" "${f##*/}"
+  done | sort -u -k1,1
+}
+record() {
+  log=$(ls -1 "$root/_diag" | grep '^Worker_' | sort | tail -n 1)
+  before=$(cat "$dir/cpu" 2>/dev/null)
+  after=$(sed -n 's/^usage_usec //p' /sys/fs/cgroup/cpu.stat 2>/dev/null)
+  cpu=null
+  if [ -n "$before" ] && [ -n "$after" ] && [ "$after" -ge "$before" ]; then cpu=$(((after - before) / 1000)); fi
+  mkdir -p "$dir"
+  (packages) | jq -Rnc --arg log "$log" --argjson cpu "$cpu" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{log: $log, at: $at, cpuMs: $cpu, packages: [inputs | split("\t") | {name: .[2], bytes: (.[1] | tonumber)}]}' >> "$dir/jobs.jsonl"
+  rm -f "$dir/cpu" "$dir/started"
+}
+record 2>/dev/null || true
+if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+  find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+fi
+exit 0
+EOF
+}
+
+# Installs the pinned runner into a registration's directory (if it is not there yet) and registers it with GitHub.
+# The token reaches config.sh only through its environment (ACTIONS_RUNNER_INPUT_TOKEN): never on a command line,
+# never on disk.
+register_script() {
+  local inst=$1 url=$2 name=$3 labels=$4 group=$5 token=$6
+  local dir=$RUNNERS_HOME/$inst
+  local tarball_url=https://github.com/actions/runner/releases/download/v$RUNNER_VERSION/actions-runner-linux-$ARCH-$RUNNER_VERSION.tar.gz
+  local proxy=${NODE[PROXY]-}
+  cat <<SCRIPT
+set -euo pipefail
+$(if [[ -n $proxy ]]; then printf "export https_proxy='%s' http_proxy='%s' no_proxy='localhost,127.0.0.1,::1'\n" "$proxy" "$proxy"; fi)
+mkdir -p $dir
+cd $dir
+if [ ! -x ./config.sh ]; then
+  echo '--> GitHub Actions runner $RUNNER_VERSION'
+  if [ -f /run/node-runner-runner.tgz ]; then cp /run/node-runner-runner.tgz runner.tgz; else curl -fsSL --retry 3 -o runner.tgz '$tarball_url'; fi
+  echo '${RUNNER_SHA256[$ARCH]}  runner.tgz' | sha256sum -c --quiet - || { echo 'the runner download does not match its checksum'; exit 1; }
+  tar xzf runner.tgz
+  rm runner.tgz
+  ./bin/installdependencies.sh >/dev/null
+fi
+chown -R $RUNNER_USER:$RUNNER_USER $dir
+echo '--> registering $name with $url${labels:+ (labels: $labels)}'
+export ACTIONS_RUNNER_INPUT_TOKEN='$token'
+runuser -u $RUNNER_USER -- ./config.sh --unattended --url '$url' --name '$name' --work _work --replace$([[ -n $labels ]] && printf " --labels '%s'" "$labels")$([[ -n $group ]] && printf " --runnergroup '%s'" "$group")
+unset ACTIONS_RUNNER_INPUT_TOKEN
+$(env_script "$dir")
+SCRIPT
+}
+
+# The runner's environment file: job hooks, UTF-8, and the proxy (when there is one). config.sh writes the file, so
+# this comes after it.
+env_script() {
+  local dir=$1 proxy=${NODE[PROXY]-}
+  cat <<SCRIPT
+touch $dir/.env
+sed -i -e '/^ACTIONS_RUNNER_HOOK_JOB_/d' -e '/^LANG=/d' -e '/^[Hh][Tt][Tt][Pp][Ss]\{0,1\}_[Pp][Rr][Oo][Xx][Yy]=/d' -e '/^[Nn][Oo]_[Pp][Rr][Oo][Xx][Yy]=/d' $dir/.env
+{
+  echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED=$LIB/job-started.sh'
+  echo 'ACTIONS_RUNNER_HOOK_JOB_COMPLETED=$LIB/job-completed.sh'
+  echo 'LANG=C.UTF-8'
+$(if [[ -n $proxy ]]; then
+    printf "  echo 'https_proxy=%s'\n  echo 'http_proxy=%s'\n  echo 'HTTPS_PROXY=%s'\n  echo 'HTTP_PROXY=%s'\n  echo 'no_proxy=localhost,127.0.0.1,::1'\n" "$proxy" "$proxy" "$proxy" "$proxy"
+  fi)
+} >> $dir/.env
+chown $RUNNER_USER:$RUNNER_USER $dir/.env
+SCRIPT
+}
+
+# Waits for the runners to tell GitHub they are listening
+wait_listening() {
+  local since=$1 want=$2 i got
+  ((want > 0)) || return 0
+  for ((i = 0; i < 60; i++)); do
+    got=$(journalctl --unit "$UNIT" --since "$since" --output cat --no-pager 2>/dev/null | grep -c 'Listening for Jobs' || true)
+    ((got >= want)) && return 0
+    systemctl is-active --quiet "$UNIT" || return 1
+    sleep 2
+  done
+  return 1
+}
+
+start_node() {
+  local since
+  since=$(date '+%Y-%m-%d %H:%M:%S')
+  systemctl enable --quiet "$UNIT"
+  systemctl restart "$UNIT"
+  if wait_listening "$since" "$(instances | wc -l)"; then
+    say "${GREEN}The runner is connected to GitHub and waiting for jobs.${RESET}"
+  else
+    warn "the runner did not report 'Listening for Jobs' within two minutes; see: sudo node-runner logs"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Commands
+
+usage() {
+  cat <<EOF
+node-runner $VERSION: a self-hosted GitHub Actions runner in its own Ubuntu container
+
+Usage: sudo node-runner COMMAND [OPTIONS]
+
+  install     set the machine up and register the first runner
+  register    register this node with another repository (or organization)
+  set         change what jobs may use: --cpus, --cores, --cpu-list, --memory, --proxy, --allow
+  status      what the node is doing, its limits and its runners
+  check       test the isolation from inside the container (no root, no host files, internet only)
+  logs        the runners' output (journalctl options pass through)
+  shell       a shell in the container as the runner user, as jobs run (shell -c 'nproc')
+  pause       stop taking jobs, also after a reboot      resume   take jobs again
+  upgrade     update the container's packages and setup (run a newer node-runner to update it)
+  unregister  remove one registration: unregister NAME
+  uninstall   remove the container, its caches and the service
+  version     print the version
+
+Options for install and register:
+  --url URL            repository or organization, e.g. https://github.com/OWNER/REPO
+  --labels a,b         extra runner labels that workflows can ask for in runs-on
+  --name NAME          runner name on GitHub (default: this machine's name with -node)
+  --group GROUP        runner group (organizations only)
+  --token-stdin        read the registration token from standard input instead of asking for it
+  --runner-tarball F   use an already downloaded actions-runner-linux-*-$RUNNER_VERSION.tar.gz
+
+Options for install and set:
+  --cpus N             how many CPUs (hardware threads, as nproc counts them) jobs may use; whole cores are given
+                       first, from the highest-numbered core down
+  --cores N            how many whole cores jobs may use, with all their threads
+  --cpu-list LIST      exactly which CPUs, e.g. 8-15,24-31
+  --memory GB          how much memory jobs may use, in GB
+  --proxy URL          HTTP proxy for the runner and jobs (none to remove); a proxy on 127.0.0.1 works too
+  --allow LIST         private endpoints jobs may still reach, e.g. "10.0.0.5:3142" (none to clear)
+  --mirror URL         Ubuntu mirror for the container (default: this machine's)
+  --packages ci|base   ci (default) adds compilers, Java, Playwright's libraries and Windows cross tools
+  --extra-packages "a b"  more Ubuntu packages for the container
+
+General: --yes (no questions; defaults), --now (do not wait for a running job to finish)
+Documentation: https://github.com/un-canon/node-runner
+EOF
+}
+
+# Option parsing: --key value and --flag; unknown options are errors
+declare -A OPT=()
+POSITIONAL=()
+parse_options() {
+  local key
+  # keys use '_' where the option has '-': --cpu-list is OPT[cpu_list]
+  while (($#)); do
+    case $1 in
+      -y) OPT[yes]=1 ;;
+      --yes | --now | --token-stdin)
+        key=${1#--}
+        OPT[${key//-/_}]=1
+        ;;
+      --url | --labels | --name | --group | --runner-tarball | --cpus | --cores | --cpu-list | --memory | --proxy | --allow | --mirror | --packages | --extra-packages)
+        key=${1#--}
+        (($# >= 2)) || die "$1 needs a value"
+        OPT[${key//-/_}]=$2
+        shift
+        ;;
+      --*=*)
+        key=${1%%=*}
+        set -- "$key" "${1#*=}" "${@:2}"
+        continue
+        ;;
+      --token) die "the token is never taken from the command line (it would stay in your shell history); you will be asked for it, or use --token-stdin" ;;
+      -h | --help) OPT[help]=1 ;;
+      -*) die "unknown option: $1 (see node-runner --help)" ;;
+      *) POSITIONAL+=("$1") ;;
+    esac
+    shift
+  done
+  return 0
+}
+
+# Fills NODE[CPU_LIST], NODE[CPUS] and NODE[MEMORY_GB] from --cpu-list, --cores, --cpus and --memory; what is not
+# given keeps its current value, or is asked for on a new install
+choose_limits() {
+  local online siblings total cores mem list='' n gb
+  online=$(online_cpus)
+  siblings=$(core_siblings)
+  total=$(count_cpus "$online")
+  cores=$(cores_desc "$online" "$siblings" | grep -c .)
+  mem=$(memory_gb)
+  if [[ -z ${NODE[CPU_LIST]-}${OPT[cpu_list]-}${OPT[cores]-}${OPT[cpus]-} || -z ${NODE[MEMORY_GB]-}${OPT[memory]-} ]]; then
+    say "This machine has $total CPUs ($cores cores) and $mem GB of memory. You decide how much of it jobs may use."
+  fi
+  if [[ -n ${OPT[cpu_list]-} ]]; then
+    list=${OPT[cpu_list]}
+    expand_cpus "$list" >/dev/null 2>&1 || die "--cpu-list: not a CPU list: $list"
+    local c
+    for c in $(expand_cpus "$list"); do
+      expand_cpus "$online" | grep -qx "$c" || die "--cpu-list: CPU $c is not online on this machine ($online)"
+    done
+    list=$(expand_cpus "$list" | sort -nu | compress_cpus)
+  elif [[ -n ${OPT[cores]-} ]]; then
+    n=${OPT[cores]}
+    is_uint "$n" && ((n <= cores)) || die "--cores: give a number from 1 to $cores"
+    list=$(pick_cores "$n" "$online" "$siblings") || die "could not pick $n cores"
+  elif [[ -n ${OPT[cpus]-} || -z ${NODE[CPU_LIST]-} ]]; then
+    n=${OPT[cpus]-}
+    [[ -n $n ]] || ask n "CPUs for jobs (1-$total)" "$((total > 1 ? total / 2 : 1))"
+    is_uint "$n" && ((n <= total)) || die "CPUs: give a number from 1 to $total"
+    list=$(pick_cpus "$n" "$online" "$siblings") || die "could not pick $n CPUs"
+  else
+    list=${NODE[CPU_LIST]}
+  fi
+  gb=${OPT[memory]-}
+  gb=${gb%[Gg][Bb]}
+  gb=${gb%[Gg]}
+  if [[ -z $gb ]]; then
+    if [[ -n ${NODE[MEMORY_GB]-} ]]; then
+      gb=${NODE[MEMORY_GB]}
+    else
+      ask gb "Memory for jobs in GB (2-$mem)" "$((mem >= 8 ? mem / 2 : 2))"
+      gb=${gb%[Gg][Bb]}
+      gb=${gb%[Gg]}
+    fi
+  fi
+  is_uint "$gb" && ((gb >= 2 && gb <= mem)) || die "memory: give a whole number of GB from 2 to $mem"
+  ((mem - gb >= 2)) || warn "jobs may use ${gb} of this machine's $mem GB; little is left for the machine's own programs"
+  NODE[CPU_LIST]=$list
+  NODE[CPUS]=$(count_cpus "$list")
+  NODE[MEMORY_GB]=$gb
+  NODE[CORES]=$(cores_in "$list" "$online" "$siblings")
+}
+
+# Validates --proxy and --allow into NODE
+choose_network() {
+  if [[ -n ${OPT[proxy]-} ]]; then
+    if [[ ${OPT[proxy]} == none ]]; then
+      NODE[PROXY]=''
+    else
+      proxy_endpoint "${OPT[proxy]}" >/dev/null || die "--proxy: give an http:// or https:// URL with host and port"
+      NODE[PROXY]=${OPT[proxy]}
+    fi
+  fi
+  if [[ -n ${OPT[allow]-} ]]; then
+    if [[ ${OPT[allow]} == none ]]; then
+      NODE[ALLOW]=''
+    else
+      local a list='' entries=()
+      IFS=', ' read -ra entries <<<"${OPT[allow]}"
+      for a in "${entries[@]}"; do
+        valid_allow "$a" || die "--allow: '$a' is not ADDRESS:PORT (an IP address, not a name)"
+        list+="${list:+ }$a"
+      done
+      NODE[ALLOW]=$list
+    fi
+  fi
+}
+
+# Asks for a registration's URL, labels and name; prints nothing, sets REG_* variables
+choose_registration() {
+  REG_URL=${OPT[url]-}
+  [[ -n $REG_URL ]] || ask REG_URL "Repository or organization URL (https://github.com/OWNER/REPO)" ''
+  REG_URL=${REG_URL%/}
+  REG_URL=${REG_URL%.git}
+  valid_url "$REG_URL" || die "not a repository or organization URL: '$REG_URL'"
+  REG_INST=$(instance_of "$REG_URL")
+  [[ -n $REG_INST ]] || die "cannot name a registration for $REG_URL"
+  REG_LABELS=${OPT[labels]-}
+  REG_LABELS=${REG_LABELS// /}
+  valid_labels "$REG_LABELS" || die "labels: letters, digits, '.', '_' and '-', separated by commas"
+  REG_NAME=${OPT[name]-$(runner_name "$(hostname)")}
+  valid_name "$REG_NAME" || die "runner name: letters, digits, '.', '_' and '-'"
+  REG_GROUP=${OPT[group]-}
+  [[ -z $REG_GROUP ]] || valid_name "$REG_GROUP" || die "runner group: letters, digits, '.', '_' and '-'"
+  if [[ -n ${OPT[runner_tarball]-} ]]; then
+    [[ -f ${OPT[runner_tarball]} ]] || die "no such file: ${OPT[runner_tarball]}"
+    RUNNER_TARBALL=$(realpath "${OPT[runner_tarball]}")
+    local got
+    got=$(sha256sum <"$RUNNER_TARBALL" | cut -c1-64)
+    [[ $got == "${RUNNER_SHA256[$ARCH]}" || ${NODE_RUNNER_TEST_RUNNER_SHA256-} == "$got" ]] ||
+      die "$RUNNER_TARBALL is not actions-runner-linux-$ARCH-$RUNNER_VERSION.tar.gz (checksum $got)"
+  fi
+}
+
+# Registers with REG_* using the token; the container must be stopped
+do_register() {
+  local token=$1 regscript
+  regscript=$(register_script "$REG_INST" "$REG_URL" "$REG_NAME" "$REG_LABELS" "$REG_GROUP" "$token")
+  if [[ -n ${NODE_RUNNER_TEST_RUNNER_SHA256-} ]]; then
+    regscript=${regscript//${RUNNER_SHA256[$ARCH]}/$NODE_RUNNER_TEST_RUNNER_SHA256}
+  fi
+  step "Registering with $REG_URL"
+  printf '%s\n' "$regscript" | container_root || return 1
+  CFG=([URL]=$REG_URL [NAME]=$REG_NAME [LABELS]=$REG_LABELS [GROUP]=$REG_GROUP [REGISTERED]=$(date -u +%Y-%m-%dT%H:%M:%SZ))
+  mkdir -p "$RUNNERS_DIR"
+  conf_write "$RUNNERS_DIR/$REG_INST.conf" "${RUNNER_KEYS[@]}"
+}
+
+cmd_install() {
+  preflight
+  [[ ! -f $CONF ]] || die "node-runner is already installed here. Use: node-runner status | register | set | upgrade | uninstall"
+  declare -gA NODE=()
+  say "${BOLD}node-runner $VERSION${RESET}: a GitHub Actions runner in its own Ubuntu container."
+  note "Jobs run as an unprivileged user, see none of this machine's files and reach only the public internet."
+  choose_registration
+  choose_limits
+  choose_network
+  local token
+  say ''
+  say "The token comes from the repository's Settings > Actions > Runners > New self-hosted runner page (valid for one hour)."
+  read_token token registration
+
+  # the mirror this machine already uses (the container is Ubuntu 24.04 whatever this machine runs)
+  local mirror='' security=''
+  if [[ -n ${OPT[mirror]-} ]]; then
+    mirror=${OPT[mirror]%/}/ security=$mirror
+  else
+    local f
+    for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
+      [[ -f $f ]] || continue
+      read -r mirror security < <(mirrors_from_sources "$f" "$(os_release VERSION_CODENAME)" || true) || true
+      [[ -n $mirror ]] && break
+    done
+    if [[ -z $mirror ]]; then
+      if [[ $ARCH == x64 ]]; then mirror=http://archive.ubuntu.com/ubuntu/ security=http://security.ubuntu.com/ubuntu/; else mirror=http://ports.ubuntu.com/ubuntu-ports/ security=$mirror; fi
+    fi
+  fi
+  [[ ${OPT[packages]-ci} =~ ^(ci|base)$ ]] || die "--packages: ci or base"
+  NODE[MIRROR]=$mirror
+  NODE[SECURITY_MIRROR]=$security
+  NODE[PACKAGES]=${OPT[packages]-ci}
+  NODE[EXTRA_PACKAGES]=${OPT[extra_packages]-}
+  [[ ${NODE[EXTRA_PACKAGES]} =~ ^[a-z0-9.+:\ -]*$ ]] || die "--extra-packages: Ubuntu package names separated by spaces"
+  NODE[PROXY]=${NODE[PROXY]-}
+  NODE[ALLOW]=${NODE[ALLOW]-}
+  NODE[UPKEEP]=0
+  NODE[INSTALLED]=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+  host_packages
+  install -d -m 700 "$STATE_DIR"
+  install -d -m 755 "$CONF_DIR" "$RUNNERS_DIR"
+  save_node
+  install -m 755 "$(self_path)" "$BIN"
+  build_rootfs
+
+  step "Setting up the container"
+  setup_script | container_root || die "setting up the container failed; fix the cause above, then run: sudo node-runner upgrade"
+  NODE[UPKEEP]=$UPKEEP
+  save_node
+  write_unit
+
+  if ! do_register "$token"; then
+    token=''
+    die "registration failed (see above). The rest is installed; with a new token run: sudo node-runner register --url $REG_URL"
+  fi
+  token=''
+  step "Starting"
+  start_node
+  cmd_check || warn "a check failed: see above"
+  summary
+}
+
+summary() {
+  say ''
+  say "${BOLD}Done.${RESET} Jobs get $(limits_text)."
+  say "  Change that:         sudo node-runner set --cpus N --memory GB"
+  say "  See what it does:    sudo node-runner status"
+  say "  Stop taking jobs:    sudo node-runner pause      (and resume)"
+  say "  Remove everything:   sudo node-runner uninstall"
+  say "Workflows send jobs here with runs-on: [self-hosted${REG_LABELS:+, ${REG_LABELS//,/, }}]."
+}
+
+# This script's file, which install and upgrade copy to /usr/local/sbin
+self_path() { realpath "${BASH_SOURCE[0]}"; }
+
+cmd_register() {
+  preflight
+  load_node
+  choose_registration
+  [[ ! -f $RUNNERS_DIR/$REG_INST.conf ]] || die "already registered with $REG_URL (as $REG_INST); to start over: sudo node-runner unregister $REG_INST"
+  local token
+  read_token token registration
+  wait_idle
+  systemctl stop "$UNIT" 2>/dev/null || true
+  if ! do_register "$token"; then
+    token=''
+    start_node
+    die "registration failed (see above)"
+  fi
+  token=''
+  start_node
+}
+
+cmd_unregister() {
+  preflight
+  load_node
+  local inst=${POSITIONAL[0]-}
+  [[ -n $inst && -f $RUNNERS_DIR/$inst.conf ]] || die "unregister NAME, one of: $(instances | tr '\n' ' ')"
+  conf_read "$RUNNERS_DIR/$inst.conf"
+  local url=${CFG[URL]} token=''
+  if [[ ${OPT[token_stdin]-} == 1 ]]; then read_token token removal; fi
+  wait_idle
+  systemctl stop "$UNIT" 2>/dev/null || true
+  if [[ -n $token ]]; then
+    printf '%s\n' "set -eu
+cd $RUNNERS_HOME/$inst
+export ACTIONS_RUNNER_INPUT_TOKEN='$token'
+runuser -u $RUNNER_USER -- ./config.sh remove" | container_root || warn "GitHub did not accept the removal; delete the runner on GitHub instead"
+    token=''
+  fi
+  printf 'rm -rf %s/%s\n' "$RUNNERS_HOME" "$inst" | container_root
+  rm -f "$RUNNERS_DIR/$inst.conf"
+  say "Removed $inst."
+  [[ -n ${OPT[token_stdin]-} ]] || say "The runner stays listed on GitHub as offline until a repository admin deletes it: $url/settings/actions/runners"
+  if [[ -n $(instances) ]]; then start_node; else systemctl disable --now --quiet "$UNIT" 2>/dev/null || true; fi
+}
+
+cmd_set() {
+  preflight
+  load_node
+  local restart=0 before_proxy=${NODE[PROXY]-} before_allow=${NODE[ALLOW]-}
+  if [[ -n ${OPT[cpus]-}${OPT[cores]-}${OPT[cpu_list]-}${OPT[memory]-} ]]; then choose_limits; fi
+  choose_network
+  [[ ${NODE[PROXY]-} != "$before_proxy" || ${NODE[ALLOW]-} != "$before_allow" ]] && restart=1
+  save_node
+  write_unit
+  if systemctl is-active --quiet "$UNIT"; then
+    apply_limits
+    if ((restart)); then
+      wait_idle
+      systemctl stop "$UNIT"
+      refresh_env
+      start_node
+    fi
+  elif ((restart)); then
+    refresh_env
+  fi
+  say "Jobs may use $(limits_text)${NODE[PROXY]:+; proxy ${NODE[PROXY]}}${NODE[ALLOW]:+; allowed ${NODE[ALLOW]}}."
+}
+
+# Rewrites each runner's .env (proxy, hooks); the container must be stopped
+refresh_env() {
+  local inst script=''
+  for inst in $(instances); do script+=$(env_script "$RUNNERS_HOME/$inst")$'\n'; done
+  [[ -n $script ]] && printf 'set -eu\n%s' "$script" | container_root
+  return 0
+}
+
+cmd_upgrade() {
+  preflight
+  load_node
+  local self
+  self=$(self_path)
+  if ! cmp -s "$self" "$BIN"; then install -m 755 "$self" "$BIN"; fi
+  wait_idle
+  systemctl stop "$UNIT" 2>/dev/null || true
+  step "Updating the container (upkeep $UPKEEP)"
+  setup_script | container_root || die "the update failed; the runner stays stopped until it succeeds (run upgrade again)"
+  refresh_env
+  NODE[UPKEEP]=$UPKEEP
+  save_node
+  write_unit
+  if [[ -n $(instances) ]]; then start_node; fi
+}
+
+cmd_pause() {
+  preflight
+  wait_idle
+  systemctl disable --now --quiet "$UNIT"
+  say "Paused: the runner takes no jobs, also after a reboot. Resume with: sudo node-runner resume"
+}
+
+cmd_resume() {
+  preflight
+  load_node
+  start_node
+}
+
+cmd_logs() {
+  exec journalctl --unit "$UNIT" --output cat "$@"
+}
+
+cmd_status() {
+  preflight
+  load_node
+  local state='stopped' inst
+  if systemctl is-active --quiet "$UNIT"; then
+    if busy; then state="${GREEN}running a job${RESET}"; else state="${GREEN}online, idle${RESET}"; fi
+  elif systemctl is-enabled --quiet "$UNIT" 2>/dev/null; then
+    state="${RED}stopped$(systemctl show "$UNIT" --property=Result --value | sed 's/^success$//; s/^./ (&/; s/.$/&)/')${RESET}"
+  else
+    state='paused'
+  fi
+  say "${BOLD}node-runner $VERSION${RESET} (container upkeep ${NODE[UPKEEP]}/$UPKEEP)"
+  say "  state    $state"
+  say "  limits   $(limits_text)"
+  [[ -n ${NODE[PROXY]-} ]] && say "  proxy    ${NODE[PROXY]}"
+  [[ -n ${NODE[ALLOW]-} ]] && say "  allowed  ${NODE[ALLOW]}"
+  say "  disk     $(du -sh --one-file-system "$STATE_DIR" 2>/dev/null | cut -f1) in $STATE_DIR"
+  for inst in $(instances); do
+    conf_read "$RUNNERS_DIR/$inst.conf"
+    local hist=$ROOTFS$RUNNERS_HOME/$inst/_history/jobs.jsonl jobs=0 cpu=''
+    if [[ -f $hist ]]; then
+      jobs=$(wc -l <"$hist")
+      cpu=$(awk -F'"cpuMs":' 'NF > 1 { split($2, a, /[,}]/); if (a[1] != "null") s += a[1] } END { printf "%.1f", s / 3600000 }' "$hist")
+    fi
+    say "  runner   ${BOLD}${CFG[NAME]}${RESET} for ${CFG[URL]} (labels: self-hosted${CFG[LABELS]:+, ${CFG[LABELS]//,/, }})"
+    say "           $jobs jobs done here${cpu:+, $cpu CPU-hours}; registered ${CFG[REGISTERED]}"
+  done
+  ((NODE[UPKEEP] >= UPKEEP)) || warn "the container's setup is older than this node-runner: run sudo node-runner upgrade"
+}
+
+# Runs a command in the running container as the runner user, with exactly what jobs have: the container's cgroup
+# (its CPUs and memory) and namespaces, no capabilities, no new privileges
+in_container() {
+  local leader cg
+  leader=$(container_leader)
+  [[ -n $leader ]] || die "the container is not running (sudo node-runner status)"
+  cg=$(sed -n 's/^0:://p' "/proc/$leader/cgroup")
+  (
+    printf '%s\n' "$BASHPID" >"/sys/fs/cgroup$cg/cgroup.procs" || exit 3
+    exec nsenter --target "$leader" --all --wdns="/home/$RUNNER_USER" setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_UID" \
+      --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs env -i HOME="/home/$RUNNER_USER" USER="$RUNNER_USER" \
+      LANG=C.UTF-8 TERM="${TERM:-dumb}" PATH=/usr/local/bin:/usr/bin:/bin "$@"
+  )
+}
+
+# A shell in the container as the runner user; arguments go to bash (node-runner shell -c 'nproc')
+cmd_shell() {
+  [[ $EUID -eq 0 ]] || die "run this as root: sudo node-runner shell"
+  systemctl is-active --quiet "$UNIT" || die "the container is not running (sudo node-runner status)"
+  if (($#)); then in_container /bin/bash "$@"; else in_container /bin/bash -l; fi
+}
+
+# Tests the isolation from inside the running container, as the runner user
+cmd_check() {
+  [[ $EUID -eq 0 ]] || die "run this as root: sudo node-runner check"
+  load_node
+  systemctl is-active --quiet "$UNIT" || die "the container is not running (sudo node-runner status)"
+  local leader p1 p2 listener gw targets='' a mem_bytes
+  leader=$(container_leader)
+  [[ -n $leader ]] || die "the container is not registered with systemd-machined"
+  # listeners on this machine that jobs must not reach: one on loopback, one on every address
+  p1=$((40000 + RANDOM % 10000)) p2=$((p1 + 1))
+  systemd-socket-activate --accept -l "127.0.0.1:$p1" -l "0.0.0.0:$p2" /bin/true >/dev/null 2>&1 &
+  listener=$!
+  sleep 0.5
+  gw=$(ip route show default 2>/dev/null | awk '{ print $3; exit }')
+  for a in $(own_addresses); do is_ipv4 "$a" && targets+=" $a:$p2"; done
+  targets+=" ${gw:+$gw:80 $gw:443 $gw:22} 10.0.0.1:80 172.16.0.1:80 192.168.0.1:80 192.168.1.1:80 100.100.100.100:53 169.254.169.254:80"
+  mem_bytes=$(gb_bytes "${NODE[MEMORY_GB]}")
+  local probe
+  probe=$(
+    cat <<PROBE
+bad=0
+ok() { printf '  ok    %s\n' "\$1"; }
+no() { printf '  FAIL  %s\n' "\$1"; bad=1; }
+try() { timeout 4 bash -c "exec 3<>/dev/tcp/\$1/\$2" 2>&1 && echo connected; }
+[ "\$(id -u)" != 0 ] && ok "jobs run as \$(id -un) (uid \$(id -u)), not root" || no "jobs run as root"
+if command -v sudo >/dev/null 2>&1; then no "sudo is installed in the container"; else ok "no sudo"; fi
+grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status && ok "no new privileges (setuid programs do not elevate)" || no "processes can gain privileges"
+grep -q '^CapBnd:[[:space:]]*0*$' /proc/self/status && ok "no capabilities" || no "capabilities left: \$(grep CapBnd /proc/self/status)"
+[ -e $CONF_DIR ] || [ -e $STATE_DIR ] && no "this machine's node-runner files are visible" || ok "this machine's files are not visible"
+[ "\$(nproc)" = ${NODE[CPUS]} ] && ok "jobs see ${NODE[CPUS]} CPUs" || no "jobs see \$(nproc) CPUs, not ${NODE[CPUS]}"
+[ "\$(cat /sys/fs/cgroup/memory.max 2>/dev/null)" = $mem_bytes ] && ok "memory limit ${NODE[MEMORY_GB]} GB visible to jobs" || no "memory limit seen by jobs: \$(cat /sys/fs/cgroup/memory.max 2>/dev/null)"
+out=\$(try 127.0.0.1 $p1 || true); case "\$out" in *connected*) no "a job reaches this machine's loopback (port $p1)" ;; *) ok "this machine's loopback is out of reach" ;; esac
+for t in $targets; do
+  out=\$(try "\${t%:*}" "\${t##*:}" || true)
+  case "\$out" in *connected*) no "a job reaches \$t" ;; *) ok "\$t is out of reach (\${out##*: })" ;; esac
+done
+getent hosts github.com >/dev/null && ok "DNS works" || no "DNS does not work"
+out=\$(try github.com 443 || true); case "\$out" in *connected*) ok "github.com:443 reachable" ;; *) no "github.com:443 unreachable: \$out" ;; esac
+exit \$bad
+PROBE
+  )
+  step "Checking the isolation from inside the container"
+  local rc=0
+  printf '%s\n' "$probe" | in_container /bin/bash -s || rc=$?
+  kill "$listener" 2>/dev/null || true
+  wait "$listener" 2>/dev/null || true
+  return "$rc"
+}
+
+cmd_uninstall() {
+  preflight
+  local inst urls=''
+  if [[ -f $CONF ]]; then
+    for inst in $(instances); do
+      conf_read "$RUNNERS_DIR/$inst.conf"
+      urls+="  ${CFG[URL]}/settings/actions/runners"$'\n'
+    done
+  fi
+  if [[ ${OPT[yes]-} != 1 ]]; then
+    local answer
+    ask answer "Remove the runner, its container and caches ($STATE_DIR)? Type yes" ''
+    [[ $answer == yes ]] || die "nothing removed"
+  fi
+  wait_idle
+  systemctl disable --now --quiet "$UNIT" 2>/dev/null || true
+  rm -f "$UNIT_FILE"
+  rm -rf "/etc/systemd/system/$UNIT.d" "/etc/systemd/system.control/$UNIT.d" "/run/systemd/system.control/$UNIT.d"
+  systemctl daemon-reload
+  systemctl reset-failed "$UNIT" 2>/dev/null || true
+  rm -rf --one-file-system "$STATE_DIR"
+  rm -rf "$CONF_DIR" "$RUN_DIR" "$LIB"
+  rm -f "$BIN"
+  say "node-runner is removed. The packages it installed (systemd-container, passt, debootstrap, nftables) stay."
+  [[ -z $urls ]] || say "The runner stays listed on GitHub as offline until a repository admin deletes it:"$'\n'"$urls"
+}
+
+main() {
+  ARGS=("$@")
+  local cmd=${1-help}
+  (($#)) && shift
+  # shell and logs pass everything after them on, to bash and journalctl
+  case $cmd in
+    shell)
+      cmd_shell "$@"
+      return
+      ;;
+    logs)
+      cmd_logs "$@"
+      return
+      ;;
+  esac
+  parse_options "$@"
+  if [[ ${OPT[help]-} == 1 ]]; then cmd=help; fi
+  case $cmd in
+    install) cmd_install ;;
+    register) cmd_register ;;
+    unregister) cmd_unregister ;;
+    set) cmd_set ;;
+    status) cmd_status ;;
+    check) cmd_check ;;
+    pause) cmd_pause ;;
+    resume) cmd_resume ;;
+    upgrade) cmd_upgrade ;;
+    uninstall) cmd_uninstall ;;
+    _attach) cmd_attach ;;
+    version | --version) say "node-runner $VERSION" ;;
+    help | -h | --help) usage ;;
+    *) die "unknown command: $cmd (see node-runner --help)" ;;
+  esac
+}
+
+# Sourced by the tests (NODE_RUNNER_LIB=1) for the helpers above; otherwise run. It must run from a file: piped into
+# bash, the token prompt and every command reading standard input would eat the rest of the script.
+if [[ ${NODE_RUNNER_LIB-} != 1 ]]; then
+  [[ -f ${BASH_SOURCE[0]-} ]] || die "download node-runner first, then run the file: sudo bash node-runner install"
+  main "$@"
+fi

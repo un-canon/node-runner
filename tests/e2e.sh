@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# End-to-end test of node-runner on a disposable Ubuntu 24.04 machine; CI runs it on GitHub's ubuntu-24.04 runners.
+#
+# It installs node-runner for real (container, network, limits, service) with a stand-in for the GitHub runner
+# (tests/fake-runner), then checks the isolation, the limits and live changes to them, the job hooks, restarts,
+# pause and resume, the proxy, a second registration, upgrade, and that uninstall leaves nothing behind.
+#
+# Usage: sudo tests/e2e.sh [base|ci]     (the container's package set; ci is what a real install gets)
+set -uo pipefail
+packages=${1:-base}
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+script=$here/../node-runner
+nr=/usr/local/sbin/node-runner
+runners=/var/lib/node-runner/rootfs/opt/actions-runner
+[[ $EUID -eq 0 ]] || {
+  echo "run as root: sudo $0" >&2
+  exit 1
+}
+
+step() { printf '\n\033[1m### %s\033[0m\n' "$*"; }
+diagnostics() {
+  systemctl status node-runner --no-pager -l 2>&1 | head -n 30
+  journalctl -u node-runner --no-pager -n 120 -o short-precise 2>&1
+}
+fail() {
+  printf '\033[31mFAIL\033[0m  %s\n' "$*"
+  diagnostics
+  exit 1
+}
+expect() {
+  local what=$1
+  shift
+  if "$@"; then printf 'ok    %s\n' "$what"; else fail "$what"; fi
+}
+# wait_for SECONDS WHAT COMMAND...: retries COMMAND once a second
+wait_for() {
+  local seconds=$1 what=$2 i
+  shift 2
+  for ((i = 0; i < seconds; i++)); do
+    if "$@" 2>/dev/null; then
+      printf 'ok    %s (%ss)\n' "$what" "$i"
+      return 0
+    fi
+    sleep 1
+  done
+  fail "$what (waited ${seconds}s)"
+}
+# How many times the runners said "Listening for Jobs" since the epoch second $1
+listening() { journalctl -u node-runner --since "@$1" -o cat --no-pager | grep -c 'Listening for Jobs'; }
+listening_at_least() { (($(listening "$1") >= $2)); }
+# A command in the container, as a job runs
+in_job() { "$nr" shell -c "$1"; }
+reachable() { in_job "timeout 4 bash -c 'exec 3<>/dev/tcp/$1/$2'" >/dev/null 2>&1; }
+not() { ! "$@"; }
+eq() { [[ $1 == "$2" ]] || {
+  printf '      expected %q, got %q\n' "$2" "$1"
+  return 1
+}; }
+token() { tr -dc 'A-Z0-9' </dev/urandom | head -c 29; }
+pasta_count() { pgrep -c '^pasta' || true; }
+
+work=$(mktemp -d)
+listeners=()
+cleanup() {
+  for p in "${listeners[@]}"; do kill "$p" 2>/dev/null; done
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+tar -C "$here/fake-runner" -czf "$work/runner.tgz" .
+NODE_RUNNER_TEST_RUNNER_SHA256=$(sha256sum <"$work/runner.tgz" | cut -c1-64)
+export NODE_RUNNER_TEST_RUNNER_SHA256
+token1=$(token)
+
+step "refusals before anything is installed"
+expect "a token on the command line is refused" not bash "$script" install --token "$token1"
+expect "a URL that is not a repository is refused" not bash "$script" install --url 'https://github.com/a/b;reboot' --yes
+expect "running from a pipe is refused" not bash -c "cat '$script' | bash -s -- version"
+
+step "install with the stand-in runner (packages: $packages)"
+since=$(date +%s)
+printf '%s\n' "$token1" | bash "$script" install --url https://github.com/example/one --labels heavy,big --cpus 2 \
+  --memory 3 --packages "$packages" --runner-tarball "$work/runner.tgz" --token-stdin --yes 2>&1 | tee "$work/install.log"
+expect "install succeeds" eq "${PIPESTATUS[1]}" 0
+expect "install reports the runner waiting for jobs" grep -q 'waiting for jobs' "$work/install.log"
+expect "the check run by install passed" not grep -q 'FAIL' "$work/install.log"
+expect "the service is active" systemctl is-active --quiet node-runner
+expect "the service starts at boot" systemctl is-enabled --quiet node-runner
+expect "the runner listens once" listening_at_least "$since" 1
+expect "a second install is refused" not bash "$script" install --yes
+
+step "isolation, from inside the container"
+expect "node-runner check passes" "$nr" check
+expect "jobs see 2 CPUs" eq "$(in_job nproc)" 2
+expect "jobs see a 3 GB memory limit" eq "$(in_job 'cat /sys/fs/cgroup/memory.max')" $((3 * 1024 * 1024 * 1024))
+expect "jobs run as uid 1001 in the container" eq "$(in_job 'id -u')" 1001
+leader=$(machinectl show node-runner --property=Leader --value)
+host_uid=$(stat -c %u "/proc/$leader")
+expect "the container's processes are an unprivileged uid range on this machine ($host_uid)" test "$host_uid" -ge 65536
+expect "jobs reach the internet over HTTPS" in_job 'curl -fsS -o /dev/null --max-time 20 https://github.com'
+expect "sudo does not exist in the container" not in_job 'command -v sudo'
+expect "setuid programs do not elevate" not in_job 'su -c true root </dev/null'
+
+step "the token was used once and stored nowhere"
+log=$runners/example-one/.config-log
+expect "config.sh got the token through its environment" grep -qx 'token-in-environment: yes' "$log"
+expect "config.sh ran as the runner user" grep -qx 'uid: 1001' "$log"
+expect "config.sh got the labels" grep -q -- '--labels heavy,big' "$log"
+expect "the token is not in config.sh's arguments" not grep -qF "$token1" "$log"
+expect "the token is in no file of node-runner's" not grep -rqF "$token1" /etc/node-runner /var/lib/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner
+expect "the token is not in the journal" not bash -c "journalctl --no-pager -o cat | grep -qF '$token1'"
+expect "the token is in no process's environment" not bash -c "grep -lF '$token1' /proc/[0-9]*/environ 2>/dev/null | grep -q ."
+
+step "the job hooks record each job and empty its checkout"
+history=$runners/example-one/_history/jobs.jsonl
+wait_for 30 "the first job is recorded" test -s "$history"
+cpu_ms=$(sed -n '1s/.*"cpuMs":\([0-9]*\).*/\1/p' "$history")
+expect "its CPU time was measured (${cpu_ms:-none} ms)" test "${cpu_ms:-0}" -ge 500
+expect "the installer it built was recorded" grep -q '"name":"example-setup.exe","bytes":1000000' "$history"
+expect "the checkout was emptied" eq "$(find "$runners/example-one/_work/example/example" -mindepth 1 | wc -l)" 0
+expect "status shows the runner idle" bash -c "'$nr' status | grep -q 'online, idle'"
+expect "status shows the job" bash -c "'$nr' status | grep -q '1 jobs done here'"
+
+step "limits change while the container runs"
+invocation=$(systemctl show node-runner --property=InvocationID --value)
+expect "set --cpus 1 --memory 2 succeeds" "$nr" set --cpus 1 --memory 2
+expect "the container was not restarted" eq "$(systemctl show node-runner --property=InvocationID --value)" "$invocation"
+expect "jobs see 1 CPU" eq "$(in_job nproc)" 1
+expect "jobs see a 2 GB memory limit" eq "$(in_job 'cat /sys/fs/cgroup/memory.max')" $((2 * 1024 * 1024 * 1024))
+expect "the unit keeps the limits for the next start" grep -qx 'MemoryMax=2G' /etc/systemd/system/node-runner.service
+expect "node-runner check still passes" "$nr" check
+
+step "pause waits for a running job"
+echo 15 >"$runners/example-one/job"
+wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+started=$(date +%s)
+"$nr" pause | tee "$work/pause.log"
+waited=$(($(date +%s) - started))
+expect "pause said it waits for the job" grep -q 'A job is running' "$work/pause.log"
+expect "pause waited for the job (${waited}s)" test "$waited" -ge 5
+expect "the service is stopped" not systemctl is-active --quiet node-runner
+expect "the service does not start at boot" not systemctl is-enabled --quiet node-runner
+expect "the job finished and was recorded" eq "$(wc -l <"$history")" 2
+expect "pasta stopped with the container" eq "$(pasta_count)" 0
+
+step "resume"
+since=$(date +%s)
+expect "resume succeeds" "$nr" resume
+expect "the service is active again" systemctl is-active --quiet node-runner
+expect "the service starts at boot again" systemctl is-enabled --quiet node-runner
+wait_for 60 "the runner listens again" listening_at_least "$since" 1
+
+step "a failed runner restarts the container"
+since=$(date +%s)
+echo 3 >"$runners/example-one/exit-code"
+wait_for 60 "systemd restarted the container" bash -c "(( \$(systemctl show node-runner --property=NRestarts --value) >= 1 ))"
+wait_for 90 "the runner listens after the restart" listening_at_least "$since" 1
+expect "one pasta serves the container" eq "$(pasta_count)" 1
+expect "node-runner check passes after the restart" "$nr" check
+
+step "a restart of the service (as after a reboot)"
+since=$(date +%s)
+expect "systemctl restart succeeds" systemctl restart node-runner
+wait_for 90 "the runner listens" listening_at_least "$since" 1
+expect "one pasta serves the container" eq "$(pasta_count)" 1
+expect "the limits survived" eq "$(in_job nproc)" 1
+
+step "a proxy on this machine's loopback"
+systemd-socket-activate --accept -l 127.0.0.1:3128 /bin/true >/dev/null 2>&1 &
+listeners+=("$!")
+systemd-socket-activate --accept -l 127.0.0.1:3129 /bin/true >/dev/null 2>&1 &
+listeners+=("$!")
+sleep 0.5
+expect "set --proxy succeeds" "$nr" set --proxy http://127.0.0.1:3128 --now
+wait_for 60 "the container is back" systemctl is-active --quiet node-runner
+expect "the runner's environment has the proxy" grep -qx 'https_proxy=http://127.0.0.1:3128' "$runners/example-one/.env"
+wait_for 30 "jobs reach the proxy's port" reachable 127.0.0.1 3128
+expect "jobs still cannot reach another port on this machine's loopback" not reachable 127.0.0.1 3129
+expect "set --proxy none succeeds" "$nr" set --proxy none --now
+wait_for 60 "the container is back" systemctl is-active --quiet node-runner
+expect "the runner's environment has no proxy" not grep -qi 'proxy' "$runners/example-one/.env"
+expect "the proxy's port is out of reach again" not reachable 127.0.0.1 3128
+
+step "a second registration"
+since=$(date +%s)
+token2=$(token)
+printf '%s\n' "$token2" | "$nr" register --url https://github.com/example/two --labels heavy --runner-tarball "$work/runner.tgz" --token-stdin
+expect "register succeeds" eq "${PIPESTATUS[1]}" 0
+wait_for 90 "both runners listen" listening_at_least "$since" 2
+expect "status lists both" eq "$("$nr" status | grep -c 'runner   ')" 2
+expect "the second token is stored nowhere" not grep -rqF "$token2" /etc/node-runner /var/lib/node-runner /run/node-runner
+
+step "unregister one"
+since=$(date +%s)
+printf '%s\n' "$(token)" | "$nr" unregister example-two --token-stdin
+expect "unregister succeeds" eq "${PIPESTATUS[1]}" 0
+expect "its directory is gone" test ! -e "$runners/example-two"
+expect "its configuration is gone" test ! -e /etc/node-runner/runners/example-two.conf
+wait_for 90 "the other runner listens" listening_at_least "$since" 1
+expect "status lists one runner" eq "$("$nr" status | grep -c 'runner   ')" 1
+
+step "upgrade runs the setup again"
+since=$(date +%s)
+expect "upgrade succeeds" "$nr" upgrade
+wait_for 90 "the runner listens after the upgrade" listening_at_least "$since" 1
+expect "node-runner check passes after the upgrade" "$nr" check
+expect "the history survived" test "$(wc -l <"$history")" -ge 2
+
+step "uninstall"
+expect "uninstall succeeds" "$nr" uninstall --yes
+expect "the service is gone" not systemctl cat node-runner.service
+expect "no files are left" not ls -d /var/lib/node-runner /etc/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner
+expect "no pasta is left" eq "$(pasta_count)" 0
+expect "the machine is gone" not machinectl show node-runner
+
+printf '\n\033[32mall end-to-end checks passed\033[0m\n'

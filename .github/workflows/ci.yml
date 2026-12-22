@@ -1,0 +1,34 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the commit-message check reads the PR's commits
+      - uses: jdx/mise-action@v2 # installs Node, ShellCheck and shfmt from mise.toml
+      - run: mise run check
+      - name: commit messages are English (S16)
+        if: github.event_name == 'pull_request'
+        run: node tools/std-check.mjs --commits origin/${{ github.base_ref }}..HEAD
+      - run: mise run test
+
+  # A real install on a throwaway Ubuntu 24.04 machine, with a stand-in for the GitHub runner (tests/fake-runner)
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        packages: [base, ci]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo bash tests/e2e.sh ${{ matrix.packages }}
