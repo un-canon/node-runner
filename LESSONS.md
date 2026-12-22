@@ -82,3 +82,15 @@ machine's CPUs, not the container's; write its PID to the container's `cgroup.pr
 
 **`config.sh` takes the token from `ACTIONS_RUNNER_INPUT_TOKEN`.** That keeps it off the command line.
 - 2026-12-22: verified with a fake token, which reached GitHub's API (404). Seen 1×.
+
+## Installing and updating
+
+**Every long command must leave a state that the same command can pick up again.** The first real install stopped
+at the start of debootstrap (cause unknown: a lost connection or Ctrl+C), and running it again was refused as
+"already installed", although no runner existed; `status` called the half-installed node "paused".
+- 2026-12-22: seen on the first owner's machine; `install` now continues when no runner is registered, `status` says
+  "not set up", and an update whose container setup did not finish runs again the next time. Seen 1×.
+
+**A command that ends with "start the node" must keep a paused node paused.** `upgrade` enabled and started the
+service whenever a runner was registered, so it undid `pause`; an automatic update would have done so unattended.
+- 2026-12-22: found while adding automatic updates. Seen 1×.

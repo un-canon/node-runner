@@ -2,8 +2,9 @@
 # End-to-end test of node-runner on a disposable Ubuntu 24.04 machine; CI runs it on GitHub's ubuntu-24.04 runners.
 #
 # It installs node-runner for real (container, network, limits, service) with a stand-in for the GitHub runner
-# (tests/fake-runner), then checks the isolation, the limits and live changes to them, the job hooks, restarts,
-# pause and resume, the proxy, a second registration, upgrade, and that uninstall leaves nothing behind.
+# (tests/fake-runner), after an install that stops part way, then checks the isolation, the limits and live changes to
+# them, the job hooks, restarts, pause and resume, the proxy, a second registration, upgrade, updates from stand-in
+# releases (tests make them from this script), and that uninstall leaves nothing behind.
 #
 # Usage: sudo tests/e2e.sh [base|ci]     (the container's package set; ci is what a real install gets)
 set -uo pipefail
@@ -67,6 +68,15 @@ eq() { [[ $1 == "$2" ]] || {
   return 1
 }; }
 token() { tr -dc 'A-Z0-9' </dev/urandom 2>/dev/null | head -c 29; }
+version_of() { "$1" version | cut -d' ' -f2; }
+# The service's current run: it changes when the container restarts
+invocation() { systemctl show node-runner --property=InvocationID --value; }
+# release DIR VERSION: this node-runner as a release that says it is VERSION, with its checksum, as GitHub serves them
+release() {
+  mkdir -p "$1"
+  sed "s/^readonly VERSION=.*/readonly VERSION=$2/" "$script" >"$1/node-runner"
+  (cd "$1" && sha256sum node-runner >node-runner.sha256)
+}
 pasta_count() { pgrep -c '^pasta' || true; }
 # true when none of the paths exists
 gone() {
@@ -107,11 +117,21 @@ expect "a token on the command line is refused" not bash "$script" install --tok
 expect "a URL that is not a repository is refused" not bash "$script" install --url 'https://github.com/a/b;reboot' --yes
 expect "running from a pipe is refused" not bash -c "cat '$script' | bash -s -- version"
 
+step "an install that stops part way"
+printf '%s\n' "$token1" | bash "$script" install --url https://github.com/example/one --mirror http://127.0.0.1:9/ubuntu/ \
+  --runner-tarball "$work/runner.tgz" --token-stdin --yes >"$work/stopped.log" 2>&1
+expect "an install whose container cannot be built fails" eq "$?" 1
+expect "it says why" grep -q 'debootstrap failed' "$work/stopped.log"
+expect "status says the install stopped part way" bash -c "'$nr' status | grep -q 'not set up'"
+expect "no service was set up" gone /etc/systemd/system/node-runner.service
+expect "update waits for the install to finish" not "$nr" update
+
 step "install with the stand-in runner (packages: $packages)"
 heard=$(listening)
 printf '%s\n' "$token1" | bash "$script" install --url https://github.com/example/one --labels heavy,big --cpus 2 \
   --memory 3 --packages "$packages" --runner-tarball "$work/runner.tgz" --token-stdin --yes 2>&1 | tee "$work/install.log"
 expect "install succeeds" eq "${PIPESTATUS[1]}" 0
+expect "install picked up where the stopped one ended" grep -q 'picks up where it stopped' "$work/install.log"
 expect "install reports the runner waiting for jobs" grep -q 'waiting for jobs' "$work/install.log"
 expect "the check run by install passed" not grep -q 'FAIL' "$work/install.log"
 expect "the service is active" systemctl is-active --quiet node-runner
@@ -236,10 +256,84 @@ wait_for 90 "the runner listens after the upgrade" listening_since "$heard" 1
 expect "node-runner check passes after the upgrade" "$nr" check
 expect "the history survived" test "$(wc -l <"$history")" -ge 2
 
+step "upgrade keeps a paused node paused"
+expect "pause succeeds" "$nr" pause
+expect "upgrade succeeds" "$nr" upgrade
+expect "the service is still stopped" not systemctl is-active --quiet node-runner
+expect "it still does not start at boot" not systemctl is-enabled --quiet node-runner
+heard=$(listening)
+expect "resume succeeds" "$nr" resume
+wait_for 90 "the runner listens again" listening_since "$heard" 1
+
+step "one command changes the node at a time"
+flock /run/node-runner.lock sleep 6 &
+locker=$!
+sleep 1
+started=$(date +%s)
+"$nr" set --memory 3 >"$work/locked.log" 2>&1
+waited=$(($(date +%s) - started))
+expect "set said it waits for the other command" grep -q 'Another node-runner command' "$work/locked.log"
+expect "set waited for it (${waited}s)" test "$waited" -ge 3
+wait "$locker"
+
+step "automatic updates are off until they are turned on"
+expect "install set up no update timer" gone /etc/systemd/system/node-runner-update.timer
+expect "set --auto-update on succeeds" "$nr" set --auto-update on
+expect "the daily timer starts at boot" systemctl is-enabled --quiet node-runner-update.timer
+expect "the daily timer is waiting" systemctl is-active --quiet node-runner-update.timer
+expect "status says updates are automatic" bash -c "'$nr' status | grep -q 'updates  automatic'"
+expect "set --auto-update off succeeds" "$nr" set --auto-update off
+expect "the timer is gone" gone /etc/systemd/system/node-runner-update.timer /etc/systemd/system/node-runner-update.service
+expect "set --auto-update on succeeds again" "$nr" set --auto-update on
+
+step "update installs only a newer release that matches its checksum"
+release "$work/old" 0.0.1
+before=$(invocation)
+expect "update with an older release succeeds" env NODE_RUNNER_RELEASES="file://$work/old" "$nr" update
+expect "node-runner was not replaced" cmp -s "$script" "$nr"
+release "$work/tampered" 9.9.9
+echo 'echo tampered' >>"$work/tampered/node-runner"
+expect "a release that does not match its checksum is refused" not env NODE_RUNNER_RELEASES="file://$work/tampered" "$nr" update
+expect "node-runner was not replaced" cmp -s "$script" "$nr"
+expect "the container was not restarted" eq "$(invocation)" "$before"
+
+step "the daily timer's service installs a newer release"
+release "$work/new" 9.9.9
+mkdir -p /etc/systemd/system/node-runner-update.service.d
+printf '[Service]\nEnvironment=NODE_RUNNER_RELEASES=file://%s/new\n' "$work" >/etc/systemd/system/node-runner-update.service.d/test.conf
+systemctl daemon-reload
+heard=$(listening)
+expect "the update service succeeds" systemctl start node-runner-update.service
+expect "node-runner is the new release" eq "$(version_of "$nr")" 9.9.9
+expect "the one before is kept" eq "$(version_of "$nr.previous")" "$(version_of "$script")"
+wait_for 90 "the runner listens after the update" listening_since "$heard" 1
+expect "node-runner check passes after the update" "$nr" check
+before=$(invocation)
+expect "update with the same release succeeds" env NODE_RUNNER_RELEASES="file://$work/new" "$nr" update
+expect "the container was not restarted" eq "$(invocation)" "$before"
+
+step "an update whose container setup did not finish runs it again"
+upkeep=$(sed -n 's/^readonly UPKEEP=//p' "$script")
+sed -i 's/^UPKEEP=.*/UPKEEP=0/' /etc/node-runner/node.conf
+heard=$(listening)
+expect "update succeeds" env NODE_RUNNER_RELEASES="file://$work/new" "$nr" update
+expect "the container's setup is current" grep -qx "UPKEEP=$upkeep" /etc/node-runner/node.conf
+wait_for 90 "the runner listens again" listening_since "$heard" 1
+
+step "with automatic updates off, the timer's command does nothing"
+release "$work/newer" 9.9.10
+expect "set --auto-update off succeeds" "$nr" set --auto-update off
+expect "update --auto succeeds" env NODE_RUNNER_RELEASES="file://$work/newer" "$nr" update --auto
+expect "node-runner was not replaced" eq "$(version_of "$nr")" 9.9.9
+expect "set --auto-update on succeeds" "$nr" set --auto-update on
+
 step "uninstall"
 expect "uninstall succeeds" "$nr" uninstall --yes
 expect "the service is gone" not systemctl cat node-runner.service
-expect "no files are left" gone /var/lib/node-runner /etc/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner /etc/systemd/system/node-runner.service
+expect "the update timer is gone" not systemctl cat node-runner-update.timer
+expect "no files are left" gone /var/lib/node-runner /etc/node-runner /usr/local/sbin/node-runner /usr/local/sbin/node-runner.previous \
+  /usr/local/lib/node-runner /run/node-runner /etc/systemd/system/node-runner.service /etc/systemd/system/node-runner-update.service \
+  /etc/systemd/system/node-runner-update.timer /etc/systemd/system/node-runner-update.service.d
 expect "no pasta is left" eq "$(pasta_count)" 0
 expect "the machine is gone" not machinectl show node-runner
 
