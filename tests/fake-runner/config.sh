@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")"
 {
   printf 'args:'
-  printf ' %q' "$@"
+  printf ' %s' "$@"
   printf '\ntoken-in-environment: %s\nuid: %s\n' "${ACTIONS_RUNNER_INPUT_TOKEN:+yes}" "$(id -u)"
 } >>.config-log
 if [ "$(id -u)" = 0 ]; then

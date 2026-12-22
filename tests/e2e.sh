@@ -76,13 +76,14 @@ gone() {
     }
   done
 }
-# true when the text $1 is in no file under the paths that exist (grep must run and find nothing)
+# true when the text $1 is in no file under the paths that exist (grep must run and find nothing). The container's
+# network namespace, bind-mounted at /run/node-runner/netns, is not a file that can be read.
 nowhere() {
   local text=$1 p paths=()
   shift
   for p; do [[ -e $p ]] && paths+=("$p"); done
   ((${#paths[@]})) || return 0
-  grep -rqF -- "$text" "${paths[@]}"
+  grep -rqF --exclude=netns -- "$text" "${paths[@]}"
   [[ $? -eq 1 ]]
 }
 
