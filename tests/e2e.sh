@@ -149,6 +149,22 @@ no_units() {
     return 1
   }
 }
+# The jobs' workers (Runner.Worker) running on this machine, and true once there are $1 of them
+worker_pids() { pgrep -x Runner.Worker || true; }
+workers() { (($(worker_pids | wc -l) == $1)); }
+# true when every worker runs in node-runner.service's cgroup or below it, so that its limits hold for them together
+workers_in_service_cgroup() {
+  local cg pid path
+  cg=$(systemctl show node-runner --property=ControlGroup --value)
+  [[ -n $cg ]] || return 1
+  for pid in $(worker_pids); do
+    path=$(sed -n 's/^0:://p' "/proc/$pid/cgroup")
+    [[ $path == "$cg" || $path == "$cg"/* ]] || {
+      printf '      worker %s runs in %s, not under %s\n' "$pid" "$path" "$cg"
+      return 1
+    }
+  done
+}
 # The container's size in a job: GB, as df rounds them up
 disk_in_job() { in_job 'df -BG --output=size / | tail -n 1 | tr -dc 0-9'; }
 # MB of this machine's disk that the container's image takes; true when that is less than $1
@@ -258,6 +274,14 @@ expect "the container's processes are an unprivileged uid range on this machine 
 expect "jobs reach the internet over HTTPS" in_job 'curl -fsS -o /dev/null --max-time 20 https://github.com'
 expect "sudo does not exist in the container" not in_job 'command -v sudo'
 expect "setuid programs do not elevate" not in_job 'su -c true root </dev/null'
+
+if [[ $packages == ci ]]; then
+  step "the ci package set has what Tauri apps and OCR jobs build with"
+  expect "pkg-config finds WebKitGTK 4.1, JavaScriptCore 4.1, libsoup 3, librsvg and the Ayatana indicator" \
+    in_job 'pkg-config --exists webkit2gtk-4.1 javascriptcoregtk-4.1 libsoup-3.0 librsvg-2.0 ayatana-appindicator3-0.1'
+  expect "xvfb-run and xauth are there" in_job 'command -v xvfb-run && command -v xauth'
+  expect "Tesseract reads Russian" in_job 'tesseract --list-langs 2>&1 | grep -qx rus'
+fi
 
 step "the token was used once and stored nowhere"
 log=$runners/example-one/.config-log
@@ -413,6 +437,17 @@ expect "register succeeds" eq "${PIPESTATUS[1]}" 0
 wait_for 90 "both runners listen" listening_since "$heard" 2
 expect "status lists both" eq "$("$nr" status | grep -c 'runner   ')" 2
 expect "the second token is stored nowhere" nowhere "$token2" /etc/node-runner /var/lib/node-runner /run/node-runner
+# a job on each runner at once: both run in the node's one container, so its limits hold for the two together
+mem_bytes=$(($(sed -n 's/^MEMORY_GB=//p' /etc/node-runner/node.conf) * 1024 * 1024 * 1024))
+started_before=$(said 'fake runner: job started') whole_before=$(said "job started, memory.max $mem_bytes")
+echo 6 >"$runners/example-one/job"
+echo 6 >"$runners/example-two/job"
+wait_for 20 "both runners run a job at once" workers 2
+expect "both jobs run in the service's cgroup, under its limits" workers_in_service_cgroup
+expect "the service's memory limit is the node's" eq "$(systemctl show node-runner --property=MemoryMax --value)" "$mem_bytes"
+wait_for 10 "both jobs said what they see" jobs_started $((started_before + 2))
+expect "each job sees all of it" eq "$(said "job started, memory.max $mem_bytes")" $((whole_before + 2))
+wait_for 30 "both jobs finish" workers 0
 
 step "unregister one"
 heard=$(listening)
@@ -490,6 +525,8 @@ expect "jobs still see 1 CPU" eq "$(in_job nproc)" 1
 sleep 3
 expect "set --cancel succeeds" "$nr" set --cancel
 expect "status shows no planned change" not bash -c "'$nr' status | grep -q planned"
+# (a stopped planned service that systemd listed as failed would keep the machine "degraded")
+expect "the planned service it stopped did not fail" not systemctl is-failed --quiet node-runner-planned.service
 expect "the planned service is gone" gone /etc/node-runner/planned.conf /etc/systemd/system/node-runner-planned.service
 echo 1 >"$runners/example-one/job"
 wait_for 30 "the job queued after it is taken once the running one has finished" test ! -f "$runners/example-one/job"
