@@ -24,8 +24,8 @@ readonly CONF=$CONF_DIR/node.conf
 readonly RUNNERS_DIR=$CONF_DIR/runners
 readonly RUN_DIR=/run/node-runner
 readonly BIN=/usr/local/sbin/node-runner
+# Inside the container: the start script and job hooks, the runner user, and where runners live
 readonly LIB=/usr/local/lib/node-runner
-# Inside the container: the runner user and where runners live
 readonly RUNNER_USER=runner
 readonly RUNNER_UID=1001
 readonly RUNNERS_HOME=/opt/actions-runner
@@ -275,6 +275,19 @@ mirrors_from_sources() {
   ' "$file"
 }
 
+# An apt source URI as a URL debootstrap can use: http(s) as it is; apt's mirror list method (mirror+file:FILE, as on
+# GitHub's runner images) as the first URL in that file; anything else (cdrom:, file:, a remote mirror list) as nothing
+mirror_url() {
+  case $1 in
+    http://* | https://*) printf '%s\n' "$1" ;;
+    mirror+file:*)
+      local file=${1#mirror+file:}
+      [[ -r $file ]] || return 0
+      awk '$1 ~ /^https?:\/\// { print $1; exit }' "$file"
+      ;;
+  esac
+}
+
 # Gigabytes as bytes
 gb_bytes() { printf '%s\n' $(($1 * 1024 * 1024 * 1024)); }
 
@@ -488,8 +501,12 @@ wait_idle() {
 
 write_unit() {
   local cpus=${NODE[CPU_LIST]} mem=${NODE[MEMORY_GB]}
-  mkdir -p "$LIB"
   printf 'nameserver %s\noptions edns0 trust-ad\n' "$DNS_ADDR" >"$STATE_DIR/resolv.conf"
+  # the container's own resolv.conf is where that file is mounted: a plain file, not a link into /run
+  if [[ -L $ROOTFS/etc/resolv.conf || ! -f $ROOTFS/etc/resolv.conf ]]; then
+    rm -f "$ROOTFS/etc/resolv.conf"
+    : >"$ROOTFS/etc/resolv.conf"
+  fi
   cat >"$UNIT_FILE" <<UNIT
 # Written by node-runner $VERSION (https://github.com/un-canon/node-runner); change it with \`node-runner set\`.
 [Unit]
@@ -572,8 +589,9 @@ cmd_attach() {
   rm -f "$RUN_DIR/pasta.pid"
   # pasta joins the namespace as root, then drops its privileges and sandboxes itself. No port is forwarded into
   # the container (-t, -u) and none out of it to this machine's loopback (-T, -U), except a local proxy's port.
+  # It stops with the service (it is in the service's cgroup), not by watching the namespace (--no-netns-quit).
   pasta --config-net --quiet --runas 0:0 --no-map-gw -t none -u none -T "$tcp_ns" -U none \
-    --dns-forward "$DNS_ADDR" --netns "/proc/$leader/ns/net" -P "$RUN_DIR/pasta.pid" ||
+    --dns-forward "$DNS_ADDR" --netns "/proc/$leader/ns/net" --no-netns-quit -P "$RUN_DIR/pasta.pid" ||
     die "pasta could not connect the container to the network"
   apply_limits
   for ((i = 0; i < 30; i++)); do
@@ -1050,11 +1068,13 @@ cmd_install() {
     for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
       [[ -f $f ]] || continue
       read -r mirror security < <(mirrors_from_sources "$f" "$(os_release VERSION_CODENAME)" || true) || true
+      mirror=$(mirror_url "$mirror") security=$(mirror_url "$security")
       [[ -n $mirror ]] && break
     done
     if [[ -z $mirror ]]; then
       if [[ $ARCH == x64 ]]; then mirror=http://archive.ubuntu.com/ubuntu/ security=http://security.ubuntu.com/ubuntu/; else mirror=http://ports.ubuntu.com/ubuntu-ports/ security=$mirror; fi
     fi
+    security=${security:-$mirror}
   fi
   [[ ${OPT[packages]-ci} =~ ^(ci|base)$ ]] || die "--packages: ci or base"
   NODE[MIRROR]=$mirror
@@ -1333,7 +1353,7 @@ cmd_uninstall() {
   systemctl daemon-reload
   systemctl reset-failed "$UNIT" 2>/dev/null || true
   rm -rf --one-file-system "$STATE_DIR"
-  rm -rf "$CONF_DIR" "$RUN_DIR" "$LIB"
+  rm -rf "$CONF_DIR" "$RUN_DIR"
   rm -f "$BIN"
   say "node-runner is removed. The packages it installed (systemd-container, passt, debootstrap, nftables) stay."
   [[ -z $urls ]] || say "The runner stays listed on GitHub as offline until a repository admin deletes it:"$'\n'"$urls"

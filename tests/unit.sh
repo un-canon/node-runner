@@ -147,6 +147,14 @@ EOF
 eq "$(mirrors_from_sources "$tmp/sources.list" noble)" 'http://mirror.example.org/ubuntu http://mirror.example.org/ubuntu'
 eq "$(mirrors_from_sources "$tmp/sources.list" jammy)" ''
 
+it "apt's mirror list method resolves to the list's first URL; other URIs debootstrap cannot use give nothing"
+printf '# a comment\nhttp://mirror.example.com/ubuntu/\tpriority:1\nhttps://archive.example.com/ubuntu/\tpriority:2\n' >"$tmp/apt-mirrors.txt"
+eq "$(mirror_url "mirror+file:$tmp/apt-mirrors.txt")" http://mirror.example.com/ubuntu/
+eq "$(mirror_url http://mirror.example.org/ubuntu)" http://mirror.example.org/ubuntu
+eq "$(mirror_url "mirror+file:$tmp/missing.txt")" ''
+eq "$(mirror_url cdrom:/media/ubuntu)" ''
+eq "$(mirror_url mirror://mirrors.example.com/mirrors.txt)" ''
+
 it "configuration files are read without being evaluated"
 printf 'CPUS=4\nPROXY=$(touch %s/pwned)\nnot a line\n' "$tmp" >"$tmp/node.conf"
 conf_read "$tmp/node.conf"

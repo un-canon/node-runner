@@ -56,8 +56,27 @@ eq() { [[ $1 == "$2" ]] || {
   printf '      expected %q, got %q\n' "$2" "$1"
   return 1
 }; }
-token() { tr -dc 'A-Z0-9' </dev/urandom | head -c 29; }
+token() { tr -dc 'A-Z0-9' </dev/urandom 2>/dev/null | head -c 29; }
 pasta_count() { pgrep -c '^pasta' || true; }
+# true when none of the paths exists
+gone() {
+  local p
+  for p; do
+    [[ ! -e $p ]] || {
+      printf '      still there: %s\n' "$p"
+      return 1
+    }
+  done
+}
+# true when the text $1 is in no file under the paths that exist (grep must run and find nothing)
+nowhere() {
+  local text=$1 p paths=()
+  shift
+  for p; do [[ -e $p ]] && paths+=("$p"); done
+  ((${#paths[@]})) || return 0
+  grep -rqF -- "$text" "${paths[@]}"
+  [[ $? -eq 1 ]]
+}
 
 work=$(mktemp -d)
 listeners=()
@@ -107,7 +126,7 @@ expect "config.sh got the token through its environment" grep -qx 'token-in-envi
 expect "config.sh ran as the runner user" grep -qx 'uid: 1001' "$log"
 expect "config.sh got the labels" grep -q -- '--labels heavy,big' "$log"
 expect "the token is not in config.sh's arguments" not grep -qF "$token1" "$log"
-expect "the token is in no file of node-runner's" not grep -rqF "$token1" /etc/node-runner /var/lib/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner
+expect "the token is in no file of node-runner's" nowhere "$token1" /etc/node-runner /var/lib/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner /etc/systemd/system/node-runner.service
 expect "the token is not in the journal" not bash -c "journalctl --no-pager -o cat | grep -qF '$token1'"
 expect "the token is in no process's environment" not bash -c "grep -lF '$token1' /proc/[0-9]*/environ 2>/dev/null | grep -q ."
 
@@ -188,7 +207,7 @@ printf '%s\n' "$token2" | "$nr" register --url https://github.com/example/two --
 expect "register succeeds" eq "${PIPESTATUS[1]}" 0
 wait_for 90 "both runners listen" listening_at_least "$since" 2
 expect "status lists both" eq "$("$nr" status | grep -c 'runner   ')" 2
-expect "the second token is stored nowhere" not grep -rqF "$token2" /etc/node-runner /var/lib/node-runner /run/node-runner
+expect "the second token is stored nowhere" nowhere "$token2" /etc/node-runner /var/lib/node-runner /run/node-runner
 
 step "unregister one"
 since=$(date +%s)
@@ -209,7 +228,7 @@ expect "the history survived" test "$(wc -l <"$history")" -ge 2
 step "uninstall"
 expect "uninstall succeeds" "$nr" uninstall --yes
 expect "the service is gone" not systemctl cat node-runner.service
-expect "no files are left" not ls -d /var/lib/node-runner /etc/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner
+expect "no files are left" gone /var/lib/node-runner /etc/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner /etc/systemd/system/node-runner.service
 expect "no pasta is left" eq "$(pasta_count)" 0
 expect "the machine is gone" not machinectl show node-runner
 
