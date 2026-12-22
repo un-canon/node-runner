@@ -59,6 +59,8 @@ wait_for() {
 listening() { journalctl -u node-runner -o cat --no-pager | grep -c 'Listening for Jobs' || true; }
 # true once the runners said it $2 more times than the count $1
 listening_since() { (($(listening) >= $1 + $2)); }
+# How many lines of the runners' output contain $1
+said() { journalctl -u node-runner -o cat --no-pager | grep -c -- "$1" || true; }
 # A command in the container, as a job runs
 in_job() { "$nr" shell -c "$1"; }
 reachable() { in_job "timeout 4 bash -c 'exec 3<>/dev/tcp/$1/$2'" >/dev/null 2>&1; }
@@ -201,6 +203,7 @@ expect "the unit keeps the limits for the next start" grep -qx 'MemoryMax=2G' /e
 expect "node-runner check still passes" "$nr" check
 
 step "pause lets a running job finish and takes no new one meanwhile"
+done_before=$(said 'fake runner: job done') failed_before=$(said 'fake runner: job failed')
 echo 15 >"$runners/example-one/job"
 wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
 started=$(date +%s)
@@ -216,6 +219,8 @@ cat "$work/pause.log"
 expect "pause said it lets the job finish" grep -q 'A job is running' "$work/pause.log"
 expect "pause waited for the job (${waited}s)" test "$waited" -ge 5
 expect "the job queued meanwhile was not taken" test -f "$runners/example-one/job"
+expect "the running job ended as a success" eq "$(said 'fake runner: job done')" $((done_before + 1))
+expect "no job failed" eq "$(said 'fake runner: job failed')" "$failed_before"
 expect "the service is stopped" not systemctl is-active --quiet node-runner
 expect "the service does not start at boot" not systemctl is-enabled --quiet node-runner
 expect "the job finished and was recorded" eq "$(wc -l <"$history")" 2
@@ -247,16 +252,36 @@ echo 1 >"$runners/example-one/job"
 wait_for 30 "the next job is taken" test ! -f "$runners/example-one/job"
 wait_for 30 "and finishes" not bash -c "'$nr' status | grep -q 'running a job'"
 
-step "pause --now cancels a running job, as GitHub's runner reports it, and stops at once"
-cancelled=$(journalctl -u node-runner -o cat --no-pager | grep -c 'fake runner: job cancelled')
+step "a job the runner takes as it stops is stopped too, and pause says so"
+# a job that fails to start leaves no result line in its log, so the runner cannot be stopped before it reports;
+# the job queued behind it is taken at once
+failed_before=$(said 'job failed: The runner has received a shutdown signal')
+echo 3 quiet >"$runners/example-one/job"
+wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+"$nr" pause >"$work/pause-took.log" 2>&1 &
+pauser=$!
+sleep 1
+echo 60 >"$runners/example-one/job"
+wait "$pauser"
+expect "pause succeeds" eq "$?" 0
+cat "$work/pause-took.log"
+expect "the queued job was taken" not test -f "$runners/example-one/job"
+expect "it was stopped: GitHub shows it failed" eq "$(said 'job failed: The runner has received a shutdown signal')" $((failed_before + 1))
+expect "pause says it needs a re-run" grep -q 'took another job as it stopped.*re-run it' "$work/pause-took.log"
+heard=$(listening)
+expect "resume succeeds" "$nr" resume
+wait_for 60 "the runner listens again" listening_since "$heard" 1
+
+step "pause --now stops a running job at once, and GitHub shows it failed"
+failed_before=$(said 'job failed: The runner has received a shutdown signal')
 echo 120 >"$runners/example-one/job"
 wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
 started=$(date +%s)
 expect "pause --now succeeds" "$nr" pause --now
 waited=$(($(date +%s) - started))
 expect "it did not wait for the job (${waited}s)" test "$waited" -lt 60
-expect "the runner was told to stop, and cancelled the job" \
-  test "$(journalctl -u node-runner -o cat --no-pager | grep -c 'fake runner: job cancelled')" -gt "$cancelled"
+expect "the listener was told to stop, and stopped the job" \
+  eq "$(said 'job failed: The runner has received a shutdown signal')" $((failed_before + 1))
 heard=$(listening)
 expect "resume succeeds" "$nr" resume
 wait_for 60 "the runner listens again" listening_since "$heard" 1

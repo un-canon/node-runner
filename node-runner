@@ -12,7 +12,9 @@ shopt -s nullglob
 
 readonly VERSION=0.2.1
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
-readonly UPKEEP=2
+readonly UPKEEP=3
+# The first upkeep whose container stops taking jobs when asked (start_script: SIGUSR1, SIGUSR2)
+readonly DRAIN_UPKEEP=3
 
 readonly MACHINE=node-runner
 readonly UNIT=node-runner.service
@@ -571,7 +573,8 @@ busy() {
   return 1
 }
 
-# Waits for a running job to finish, unless --now; $1 says why, instead of the usual line
+# Waits for a running job to finish, unless --now; $1 says why, instead of the usual line. Only for a container set up
+# before DRAIN_UPKEEP, whose runner may take the next job meanwhile: drain_node is the way to stop the node.
 wait_idle() {
   [[ ${OPT[now]-} == 1 ]] && return 0
   systemctl is-active --quiet "$UNIT" || return 0
@@ -579,6 +582,56 @@ wait_idle() {
     say "${1:-A job is running; waiting for it to finish (Ctrl+C to stop waiting, or pass --now to stop it).}"
     while busy; do sleep 10; done
   fi
+}
+
+# The container's payload (PID 2 inside: start_script), which runs the runners
+payload_pid() {
+  local leader
+  leader=$(container_leader)
+  [[ -n $leader ]] && pgrep -P "$leader" -f "$LIB/start" | head -n 1
+}
+
+# Lets a running job finish and takes no new one, however many wait in the queue; then the container stops. Unless
+# --now: then the caller stops the container, and the runner cancels its job. $1 says why, instead of the usual line.
+# Ctrl+C stops waiting, and the runners take jobs again.
+drain_node() {
+  [[ ${OPT[now]-} == 1 ]] && return 0
+  systemctl is-active --quiet "$UNIT" || return 0
+  local upkeep payload
+  upkeep=$(sed -n 's/^UPKEEP=//p' "$CONF" 2>/dev/null)
+  payload=$(payload_pid || true)
+  if ((${upkeep:-0} < DRAIN_UPKEEP)) || [[ -z $payload ]]; then
+    wait_idle "$@"
+    return 0
+  fi
+  local since
+  since=$(date '+%Y-%m-%d %H:%M:%S')
+  kill -USR1 "$payload"
+  if busy; then
+    say "${1:-A job is running; the runner takes no new job and stops once it has finished (Ctrl+C to stop waiting, or pass --now to stop the job at once).}"
+  fi
+  trap 'drain_cancel "$payload"' INT TERM HUP
+  local idle=0
+  while systemctl is-active --quiet "$UNIT"; do
+    sleep 1
+    # the runners stop within seconds of their job; should one not, stop the container as --now does
+    if busy; then idle=0; elif ((++idle >= 60)); then
+      systemctl stop "$UNIT"
+      break
+    fi
+  done
+  trap - INT TERM HUP
+  # a job that a runner took as it stopped (see start_script) was stopped too: say so, it needs a re-run
+  journalctl --unit "$UNIT" --since "$since" --output cat --no-pager 2>/dev/null |
+    sed -n 's/^node-runner: \(.*took another job as it stopped.*\)/\1/p' | while IFS= read -r line; do warn "$line"; done
+}
+
+drain_cancel() {
+  trap - INT TERM HUP
+  kill -USR2 "$1" 2>/dev/null || true
+  # the last runner may have stopped just now
+  systemctl is-active --quiet "$UNIT" || systemctl start "$UNIT" || true
+  die "stopped waiting; the runner takes jobs again"
 }
 
 write_unit() {
@@ -802,53 +855,186 @@ SCRIPT
 }
 
 # The container's payload, run as the runner user: waits until the host has connected the network (the egress rules
-# are loaded before the route exists), then runs every registered runner. A runner that fails restarts the container;
-# one that GitHub removed or stopped stays stopped.
+# are loaded before the route exists), then runs every registered runner, one job per start of its listener
+# (--once), and starts it again after each job. That way a runner asked to stop (SIGUSR1 from the host's node-runner:
+# pause, unregister, upgrade, ...) finishes its job and takes no other, however many wait in the queue; SIGUSR2 lets
+# it take jobs again. Stopping the container stops every runner at once: its listener cancels the running job and
+# reports it to GitHub. A runner that fails restarts the container; one that GitHub removed stays stopped.
 start_script() {
   cat <<'EOF'
 #!/bin/bash
 set -u
+draining=0 stopping=0 failed=0
+# Per runner directory: the PID of its run.sh, whether a drain stopped it (it starts again on SIGUSR2), whether its
+# listener was told to stop, and while it drains: the job it is finishing (worker PID and log) or, once that job
+# ended, since when it has been idle
+declare -A pid_of=() dir_of=() held=() told=() job_pid=() job_log=() idle_since=() signalled=()
+
+# The PIDs of runner $2's processes named $1 (Runner.Listener or Runner.Worker), from bin/ or, after GitHub's runner
+# updated itself, bin.VERSION/
+procs() {
+  local p c
+  for p in /proc/[0-9]*; do
+    read -r c 2>/dev/null <"$p/comm" || continue
+    [ "$c" = "$1" ] || continue
+    case $(readlink "$p/exe" 2>/dev/null) in "$2"bin*/"$1") echo "${p#/proc/}" ;; esac
+  done
+}
+# The newest job log of runner $1: the runner's worker writes one for every job, named by its time
+newest_job_log() {
+  local f last=''
+  for f in "$1"_diag/Worker_*; do [ -e "$f" ] && last=$f; done
+  echo "$last"
+}
+start() {
+  unset "told[$1]"
+  (cd "$1" && exec ./run.sh) &
+  pid_of[$1]=$!
+  dir_of[$!]=$1
+}
+# SIGTERM to runner $1's listener, as GitHub's own service sends: it stops a running job (GitHub then shows the job
+# failed: "The runner has received a shutdown signal"), ends its session with GitHub and exits. run.sh passes no
+# signal on, and a background job ignores SIGINT.
+stop_runner() {
+  local p
+  told[$1]=1
+  for p in $(procs Runner.Listener "$1"); do
+    [ -n "${signalled[$p]-}" ] && continue
+    signalled[$p]=1
+    kill -TERM "$p" 2>/dev/null
+  done
+}
+stop_all() {
+  local d
+  for d in "${!pid_of[@]}"; do stop_runner "$d"; done
+}
+# A drain (SIGUSR1) stops every runner without letting it take another job. A runner without a job stops at once.
+# A runner with a job stops between the job's last step and the moment the job reports its result to GitHub, which
+# the job's worker does itself: it logs "Job result after all job steps finish" in between. Until the worker exits,
+# the listener tells GitHub it is busy, so GitHub hands it no other job, and a listener stopped after the last step
+# leaves the job's result as it is.
+begin_drain() {
+  local d w
+  draining=1
+  for d in "${!pid_of[@]}"; do
+    [ -n "${told[$d]-}${job_pid[$d]-}${idle_since[$d]-}" ] && continue
+    w=$(procs Runner.Worker "$d")
+    if [ -n "$w" ]; then
+      job_pid[$d]=${w%%[[:space:]]*}
+      job_log[$d]=$(newest_job_log "$d")
+    else
+      stop_runner "$d"
+    fi
+  done
+}
+# Every 0.1 s while a runner drains. A job that ends without that line (it failed to start, or the line was missed)
+# leaves the runner able to take another job: it is given 5 s, so that a job it takes is stopped once it runs (GitHub
+# shows it failed, and it can be re-run) rather than while the runner fetches it, which GitHub reports only after
+# 10 minutes.
+drain_tick() {
+  local d
+  for d in "${!job_pid[@]}"; do
+    if [ -d "/proc/${job_pid[$d]}" ]; then
+      tail -c 65536 "${job_log[$d]}" 2>/dev/null | grep -q 'Job result after all job steps finish' || continue
+      unset "job_pid[$d]"
+      stop_runner "$d"
+    else
+      unset "job_pid[$d]"
+      idle_since[$d]=$SECONDS
+    fi
+  done
+  for d in "${!idle_since[@]}"; do
+    if [ "$(newest_job_log "$d")" != "${job_log[$d]}" ]; then
+      echo "node-runner: the runner in $d took another job as it stopped; that job is stopped too, re-run it on GitHub"
+    elif [ $((SECONDS - idle_since[$d])) -lt 5 ]; then
+      continue
+    fi
+    unset "idle_since[$d]"
+    stop_runner "$d"
+  done
+}
+# SIGUSR2: the drain was called off
+resume() {
+  local d
+  draining=0
+  job_pid=()
+  idle_since=()
+  for d in "${!held[@]}"; do
+    unset "held[$d]"
+    start "$d"
+  done
+}
+trap begin_drain USR1
+trap '[ "$stopping" = 1 ] || resume' USR2
+trap 'stopping=1; draining=1; stop_all' TERM HUP INT
+
 for i in $(seq 1 120); do
+  [ "$stopping" = 1 ] && exit 0
   [ -n "$(ip route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ] && break
   if [ "$i" = 120 ]; then echo 'node-runner: no network after 120 s'; exit 1; fi
   sleep 1
 done
 # a fresh /tmp for each start of the container (it lives on disk, like on GitHub's runners)
 find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" -exec rm -rf {} + 2>/dev/null
-declare -A dirs=()
-pids=()
-stop() {
-  trap '' TERM HUP INT
-  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
-  wait
-  exit 0
-}
-trap stop TERM HUP INT
+registered=0
 for d in /opt/actions-runner/*/; do
   [ -f "$d.runner" ] || continue
-  (cd "$d" && exec ./run.sh) &
-  pids+=("$!")
-  dirs[$!]=$d
+  registered=1
+  # asked to stop while the network came up: hold it
+  if [ "$draining" = 1 ]; then held[$d]=1; else start "$d"; fi
 done
-if [ "${#pids[@]}" = 0 ]; then
+if [ "$registered" = 0 ]; then
   echo 'node-runner: no runner is registered'
   exit 0
 fi
-left=${#pids[@]}
-while [ "$left" -gt 0 ]; do
+tick='' told_at=$SECONDS
+while [ "${#pid_of[@]}" -gt 0 ]; do
+  if [ "$draining" = 1 ] && [ -z "$tick" ]; then
+    if [ "${#job_pid[@]}" -gt 0 ] || [ "${#idle_since[@]}" -gt 0 ]; then sleep 0.1 & else sleep 2 & fi
+    tick=$!
+  fi
+  # (a signal ends the wait with `ended` unset: its trap has run)
   wait -n -p ended
   code=$?
-  [ -n "${ended:-}" ] || continue
-  left=$((left - 1))
-  if [ "$code" != 0 ]; then
-    echo "node-runner: the runner in ${dirs[$ended]} exited with $code; restarting the container"
-    for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
-    wait
-    exit "$code"
+  [ -n "${ended-}" ] || continue
+  if [ "$ended" = "$tick" ]; then
+    tick=''
+    if [ "$stopping" = 1 ]; then
+      stop_all
+    elif [ "$draining" = 1 ]; then
+      drain_tick
+      # a listener that was still starting when its runner was told to stop is up now
+      if [ $((SECONDS - told_at)) -ge 2 ]; then
+        told_at=$SECONDS
+        for d in "${!told[@]}"; do [ -z "${pid_of[$d]-}" ] || stop_runner "$d"; done
+      fi
+    fi
+    continue
   fi
-  echo "node-runner: the runner in ${dirs[$ended]} stopped (GitHub removed it, or it was told to stop)"
+  d=${dir_of[$ended]-}
+  [ -n "$d" ] || continue
+  unset "dir_of[$ended]" "pid_of[$d]" "job_pid[$d]" "idle_since[$d]"
+  if [ "$stopping" = 1 ]; then
+    echo "node-runner: the runner in $d has stopped"
+  elif [ -n "${told[$d]-}" ] && [ "$draining" = 1 ]; then
+    [ "$failed" != 0 ] || held[$d]=1
+    echo "node-runner: the runner in $d has stopped"
+  elif [ -n "${told[$d]-}" ] && [ "$code" = 0 ] && [ -f "$d.runner" ]; then
+    # the drain that stopped it was called off meanwhile
+    start "$d"
+  elif [ "$code" != 0 ]; then
+    echo "node-runner: the runner in $d exited with $code; restarting the container once the others have finished their jobs"
+    failed=$code
+    begin_drain
+  elif [ ! -f "$d.runner" ]; then
+    echo "node-runner: the runner in $d is no longer registered"
+  else
+    echo "node-runner: the runner in $d stopped (GitHub removed it, or it was told to stop)"
+  fi
 done
-echo 'node-runner: no runner is left running'
+[ -z "$tick" ] || kill "$tick" 2>/dev/null
+if [ "$failed" != 0 ]; then exit "$failed"; fi
+if [ "$draining" = 1 ]; then echo 'node-runner: every runner has stopped'; else echo 'node-runner: no runner is left running'; fi
 exit 0
 EOF
 }
@@ -1279,7 +1465,7 @@ cmd_register() {
   [[ ! -f $RUNNERS_DIR/$REG_INST.conf ]] || die "already registered with $REG_URL (as $REG_INST); to start over: sudo node-runner unregister $REG_INST"
   local token
   read_token token registration
-  wait_idle
+  drain_node
   systemctl stop "$UNIT" 2>/dev/null || true
   if ! do_register "$token"; then
     token=''
@@ -1298,7 +1484,7 @@ cmd_unregister() {
   conf_read "$RUNNERS_DIR/$inst.conf"
   local url=${CFG[URL]} token=''
   if [[ ${OPT[token_stdin]-} == 1 ]]; then read_token token removal; fi
-  wait_idle
+  drain_node
   systemctl stop "$UNIT" 2>/dev/null || true
   if [[ -n $token ]]; then
     printf '%s\n' "set -eu
@@ -1317,25 +1503,31 @@ runuser -u $RUNNER_USER -- ./config.sh remove" | container_root || warn "GitHub 
 cmd_set() {
   preflight
   load_node
-  local restart=0 before_proxy=${NODE[PROXY]-} before_allow=${NODE[ALLOW]-} before_memory=${NODE[MEMORY_GB]:-0}
+  local restart=0 before_proxy=${NODE[PROXY]-} before_allow=${NODE[ALLOW]-} before_memory=${NODE[MEMORY_GB]:-0} active=0
   if [[ -n ${OPT[cpus]-}${OPT[cores]-}${OPT[cpu_list]-}${OPT[memory]-} ]]; then choose_limits; fi
   choose_network
   [[ ${NODE[PROXY]-} != "$before_proxy" || ${NODE[ALLOW]-} != "$before_allow" ]] && restart=1
-  # A job keeps the memory it started with: less of it could get the job killed, so that waits for the job to finish.
-  # Nothing is written before then, so Ctrl+C leaves everything as it was.
-  if ((NODE[MEMORY_GB] < before_memory)); then
-    wait_idle "A job is running; jobs get less memory once it finishes, so that it is not killed (Ctrl+C to stop waiting, or pass --now to apply it at once)."
+  systemctl is-active --quiet "$UNIT" && active=1
+  # A job keeps the memory it started with: less of it could get the job killed, so the runner finishes that job,
+  # takes no other, and starts again with the new limit. Nothing is written before then, so Ctrl+C leaves everything
+  # as it was.
+  if ((NODE[MEMORY_GB] < before_memory)) && ((active)) && busy; then
+    drain_node "A job is running; jobs get less memory once it finishes, so that it is not killed. The runner takes no other job meanwhile (Ctrl+C to stop waiting, or pass --now to apply it at once)."
   fi
   save_node
   write_unit
   if systemctl is-active --quiet "$UNIT"; then
     apply_limits
     if ((restart)); then
-      wait_idle
+      drain_node
       systemctl stop "$UNIT"
       refresh_env
       start_node
     fi
+  elif ((active)); then
+    # stopped above, after its job
+    ((restart == 0)) || refresh_env
+    start_node
   elif ((restart)); then
     refresh_env
   fi
@@ -1363,7 +1555,7 @@ cmd_upgrade() {
   if ! cmp -s "$self" "$BIN"; then install -m 755 "$self" "$BIN"; fi
   # a paused node stays paused
   [[ -n $(instances) ]] && systemctl is-enabled --quiet "$UNIT" 2>/dev/null && running=1
-  wait_idle
+  drain_node
   systemctl stop "$UNIT" 2>/dev/null || true
   step "Updating the container (upkeep $UPKEEP)"
   if ! setup_script | container_root; then
@@ -1437,7 +1629,7 @@ fetch() {
 
 cmd_pause() {
   preflight
-  wait_idle
+  drain_node
   systemctl disable --now --quiet "$UNIT"
   say "Paused: the runner takes no jobs, also after a reboot. Resume with: sudo node-runner resume"
 }
@@ -1587,7 +1779,7 @@ cmd_uninstall() {
     ask answer "Remove the runner, its container and caches ($STATE_DIR)? Type yes" ''
     [[ $answer == yes ]] || die "nothing removed"
   fi
-  wait_idle
+  drain_node
   systemctl disable --now --quiet "$UNIT" 2>/dev/null || true
   detach_network
   declare -gA NODE=([AUTO_UPDATE]=off)
