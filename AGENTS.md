@@ -11,12 +11,15 @@ runs as root on machines belonging to other people, so every change is a securit
 | Isolation, network rules, limits, the container | `docs/adr/0002-container-per-node.md` |
 | Registration, tokens, removal | `docs/adr/0003-registration-token.md` |
 | Updates, automatic updates, releases | `docs/adr/0004-automatic-updates.md`, `.github/workflows/release.yml` |
+| Reports to a monitor, the faults, the report key | `docs/adr/0007-reports-to-a-monitor.md`; the judge is `report_judge` (pure, unit-tested), the stand-in monitor `tests/fake-monitor.sh` |
 | A technical trade-off | write the ADR first (`docs/adr/NNNN-title.md`: Status / Context / Decision / Consequences) |
 | Tests | `tests/unit.sh` (pure helpers), `tests/e2e.sh` (a real install on a throwaway Ubuntu 24.04 machine) |
 
 ## Hard rules
 
 1. The registration token never reaches a file, a command line, a log or a process listing. `--token` stays refused.
+   The report key (ADR-0007) reaches only `/etc/node-runner/report.key` (0600, root) and curl's standard input;
+   `--report-key` stays refused.
 2. Jobs never get root, capabilities, the machine's files, or a route to anything but the public internet (and the
    endpoints the owner allows). A change to the isolation changes `node-runner check` and `tests/e2e.sh` with it.
 3. The repository is public: no real hostnames, internal URLs, tokens or people's names, in code, tests or docs.

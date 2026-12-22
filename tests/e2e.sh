@@ -4,6 +4,7 @@
 # It installs node-runner for real (container, network, limits, service) with a stand-in for the GitHub runner
 # (tests/fake-runner), after an install that stops part way, then checks the isolation, the limits and live changes to
 # them, the job hooks, restarts, pause and resume, the proxy, a second registration, upgrade, the container's disk,
+# reports to a stand-in monitor (tests/fake-monitor.sh) and the faults they carry,
 # updates from stand-in releases (tests make them from this script), and that uninstall leaves nothing behind.
 #
 # Usage: sudo tests/e2e.sh [base|ci]     (the container's package set; ci is what a real install gets. With ci the
@@ -45,6 +46,8 @@ diagnostics() {
   systemctl status node-runner-planned --no-pager -l 2>&1 | head -n 20
   journalctl -u node-runner-planned --no-pager -n 40 -o short-precise 2>&1
   systemctl status "$mount_unit" --no-pager -l 2>&1 | head -n 12
+  journalctl -u node-runner-report --no-pager -n 40 -o short-precise 2>&1
+  [[ ! -d $monitor ]] || tail -n 20 "$work/socat.log" "$(last_request).body" 2>&1
   df -h /var/lib "$rootfs" 2>&1
   ls -lsh /var/lib/node-runner 2>&1
   local d
@@ -143,11 +146,31 @@ nowhere() {
   grep -rqF --exclude=netns -- "$text" "${paths[@]}"
   [[ $? -eq 1 ]]
 }
+# The stand-in monitor's requests (tests/fake-monitor.sh): how many have come; true once more than $1 have; the newest
+# one's files, without .headers or .body
+requests() { find "$monitor" -name '*.body' | wc -l; }
+more_requests() { (($(requests) > $1)); }
+last_request() {
+  local f
+  f=$(find "$monitor" -name '*.body' | sort | tail -n 1)
+  printf '%s' "${f%.body}"
+}
+# true when the newest report matches the jq filter, given last with jq's options before it
+body_has() { jq -e "$@" >/dev/null 2>&1 <"$(last_request).body"; }
+# a report now, as the report timer sends one, then body_has
+reported() { systemctl start node-runner-report.service && body_has "$@"; }
 
 work=$(mktemp -d)
 listeners=()
+# the stand-in monitor's requests, and the certificate this machine trusts for it while the test runs
+monitor=$work/monitor
+test_ca=/usr/local/share/ca-certificates/node-runner-test-monitor.crt
 cleanup() {
   for p in "${listeners[@]}"; do kill "$p" 2>/dev/null; done
+  if [[ -f $test_ca ]]; then
+    rm -f "$test_ca"
+    update-ca-certificates --fresh >/dev/null 2>&1
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -542,6 +565,150 @@ expect "and which one" grep -q 'sleep 6' "$work/locked.log"
 expect "set waited for it (${waited}s)" test "$waited" -ge 3
 wait "$locker"
 
+step "reports to a monitor: on only once it accepts one, with a key kept for root only"
+# a stand-in monitor on this machine's loopback, with a certificate this machine trusts (tests/fake-monitor.sh); jq
+# reads the reports
+command -v socat >/dev/null && command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq socat jq >/dev/null; }
+mkdir -p "$monitor"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
+  -keyout "$monitor/key.pem" -out "$monitor/cert.pem" 2>/dev/null
+cp "$monitor/cert.pem" "$test_ca"
+update-ca-certificates >/dev/null 2>&1
+socat "OPENSSL-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork,cert=$monitor/cert.pem,key=$monitor/key.pem,verify=0" \
+  "EXEC:bash $here/fake-monitor.sh $monitor" 2>>"$work/socat.log" &
+listeners+=("$!")
+wait_for 10 "the stand-in monitor listens" bash -c 'exec 3<>/dev/tcp/127.0.0.1/18443'
+url=https://127.0.0.1:18443/api/nodes/report
+id=0123456789abcdef.access
+key=cfast_$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 48)
+name=$(sed -n 's/^NAME=//p' /etc/node-runner/runners/example-one.conf)
+upkeep=$(sed -n 's/^readonly UPKEEP=//p' "$nr")
+expect "the key on the command line is refused" not "$nr" set --report "$url" --report-key "$key"
+echo 401 >"$monitor/status"
+printf '%s\n' "$key" | "$nr" set --report "$url" --report-id "$id" --report-key-stdin >"$work/refused.log" 2>&1
+code=${PIPESTATUS[1]}
+cat "$work/refused.log"
+expect "set --report fails when the monitor refuses the first report" eq "$code" 1
+expect "it says how the monitor answered" grep -q 'refused (HTTP 401)' "$work/refused.log"
+expect "and not the key" not grep -qF -- "$key" "$work/refused.log"
+expect "nothing was changed" gone /etc/node-runner/report.key /etc/systemd/system/node-runner-report.timer /var/lib/node-runner/report
+expect "the address was not kept" grep -qx 'REPORT_URL=' /etc/node-runner/node.conf
+rm -f "$monitor/status"
+printf '%s\n' "$key" | "$nr" set --report "$url" --report-id "$id" --report-key-stdin >"$work/report.log" 2>&1
+code=${PIPESTATUS[1]}
+cat "$work/report.log"
+expect "set --report succeeds once the monitor accepts the first report" eq "$code" 0
+expect "it does not show the key" not grep -qF -- "$key" "$work/report.log"
+expect "the report carries the service token's id" grep -qxF "CF-Access-Client-Id: $id" "$(last_request).headers"
+expect "and its secret, the key" grep -qxF "CF-Access-Client-Secret: $key" "$(last_request).headers"
+expect "it is JSON" grep -qix 'content-type: application/json' "$(last_request).headers"
+expect "it names the runner, says what the node does and gives its limits" body_has --arg name "$name" \
+  --arg client "$(version_of "$nr")" --argjson cpus "$(sed -n 's/^CPUS=//p' /etc/node-runner/node.conf)" \
+  --argjson memory "$(sed -n 's/^MEMORY_GB=//p' /etc/node-runner/node.conf)" \
+  --argjson disk "$(sed -n 's/^DISK_GB=//p' /etc/node-runner/node.conf)" \
+  '.name == $name and .phase == "online" and .working == false and .agent == "node-runner" and .client == $client and
+   .cpus == $cpus and .memoryGb == $memory and .diskGb == $disk and .faults == []'
+expect "the key is kept for root only" eq "$(stat -c '%a %U' /etc/node-runner/report.key)" '600 root'
+expect "the key is in no other file" eq "$(grep -rlF -D skip --exclude=netns -- "$key" /etc /run /usr/local/sbin /usr/local/lib/node-runner /var/lib/node-runner 2>/dev/null)" /etc/node-runner/report.key
+expect "the key is not in the journal" not bash -c "journalctl --no-pager -o cat | grep -qF -- '$key'"
+# every process's arguments and environment, sampled while reports go one after another, each answered a second late
+# so that curl is caught sending one
+echo 1 >"$monitor/delay"
+(for _ in $(seq 1 100); do
+  cat /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2>/dev/null | tr '\0' ' '
+  echo
+  sleep 0.05
+done) >"$work/processes.log" &
+sampler=$!
+while kill -0 "$sampler" 2>/dev/null; do systemctl start node-runner-report.service; done
+rm -f "$monitor/delay"
+expect "the key was in no process's arguments or environment while reports went" not grep -qF -- "$key" "$work/processes.log"
+expect "(curl was seen sending them)" grep -q 'curl .*--header @-' "$work/processes.log"
+expect "the report timer starts at boot" systemctl is-enabled --quiet node-runner-report.timer
+count=$(requests)
+wait_for 40 "the timer sends reports by itself" more_requests "$count"
+expect "status says where reports go and how the monitor answered" bash -c "'$nr' status | grep -q 'reports  to $url .*accepted (HTTP 200)'"
+
+step "reports: the faults node-runner finds"
+# the runner says it cannot reach GitHub: a fault once that has lasted a minute; the next checks run meanwhile
+echo "$(date -u '+%Y-%m-%d %H:%M:%SZ'): Runner connect error: The HTTP request timed out. Retrying until reconnected." >"$runners/example-one/say"
+wait_for 10 "the runner says it cannot reach GitHub" test ! -f "$runners/example-one/say"
+said_at=$(date +%s)
+expect "under a minute that is no fault yet" reported '.faults | all(.kind != "network")'
+echo 120000 >"$monitor/shift"
+wait_for 20 "a clock two minutes slow needs attention" reported \
+  '.faults | any(.kind == "clock" and .cause == "computer" and .level == "attention" and .value <= -119 and .value >= -121 and .fix == "time")'
+rm -f "$monitor/shift"
+wait_for 20 "and no longer once it is right" reported '.faults | all(.kind != "clock")'
+upkeep_was=$(sed -n 's/^UPKEEP=//p' /etc/node-runner/node.conf)
+sed -i 's/^UPKEEP=.*/UPKEEP=1/' /etc/node-runner/node.conf
+wait_for 20 "an outdated container needs attention" reported --argjson upkeep "$upkeep" \
+  '.faults | any(.kind == "outdated" and .cause == "upkeep" and .value == $upkeep and .fix == "restart")'
+sed -i "s/^UPKEEP=.*/UPKEEP=$upkeep_was/" /etc/node-runner/node.conf
+wait_for 20 "and no longer once it is current" reported '.faults | all(.kind != "outdated")'
+in_job 'fallocate -l "$(($(df -BM --output=avail / | tail -n 1 | tr -dc 0-9) - 150))M" /var/tmp/fill'
+wait_for 20 "a full disk is down" reported \
+  '.faults | any(.kind == "disk" and .cause == "full" and .level == "down" and .value >= 95 and .fix == "resources")'
+in_job 'rm -f /var/tmp/fill && sync'
+wait_for 20 "and fine again once there is room" reported '.faults | all(.kind != "disk" or .cause != "full")'
+left=$((said_at + 75 - $(date +%s)))
+((left > 15)) || left=15
+wait_for "$left" "a runner that cannot reach GitHub for a minute is down" reported \
+  '.faults | any(.kind == "network" and .cause == "connect" and .level == "down" and .fix == "check")'
+expect "the report holds none of the runner's words" not body_has '.. | strings | select(test("timed out"))'
+echo "$(date -u '+%Y-%m-%d %H:%M:%SZ'): Runner reconnected." >"$runners/example-one/say"
+wait_for 20 "and fine again once it has reconnected" reported '.faults | all(.kind != "network")'
+echo 'Runner is not configured.' >"$runners/example-one/say"
+wait_for 20 "a runner that is not registered is down" reported \
+  '.faults | any(.kind == "registration" and .cause == "unconfigured" and .level == "down" and .fix == "setup")'
+echo "$(date -u '+%Y-%m-%d %H:%M:%SZ'): Listening for Jobs" >"$runners/example-one/say"
+wait_for 20 "and fine again once it listens" reported '.faults | all(.kind != "registration")'
+
+echo 120 >"$runners/example-one/job"
+wait_for 20 "a job is running" running_job
+wait_for 10 "a report says so" reported '.working == true'
+in_job 'head -c 5G /dev/zero | tail >/dev/null' >/dev/null 2>&1
+wait_for 20 "a job that ran out of memory needs attention, and is named" reported --arg repo example/one \
+  '.faults | any(.kind == "memory" and .cause == "oom" and .count == 1 and .value == 3 and .job.name == "example" and
+   .job.repo == $repo and .fix == "resources")'
+expect "status shows it" bash -c "'$nr' status | grep -q 'fault    .*attention.*: a job ran out of its 3 GB of memory (job: example)'"
+expect "set --memory 4 succeeds" "$nr" set --memory 4
+wait_for 20 "the memory fault clears once the memory is above what the job had" reported '.faults | all(.kind != "memory")'
+# (a job stopped by a pause earlier in this test may be counted already: the first report reads the last 10 minutes)
+cuts=$(jq '[.faults[] | select(.kind == "cutoff") | .count] | add // 0' "$(last_request).body")
+expect "pause --now stops the job at once" "$nr" pause --now
+wait_for 20 "the job cut off needs attention, and is named" reported --argjson cuts $((cuts + 1)) \
+  '.faults | any(.kind == "cutoff" and .cause == "now" and .count == $cuts and .job.name == "example")'
+expect "a paused node says so" body_has '.phase == "paused" and .working == false'
+heard=$(listening)
+expect "resume succeeds" "$nr" resume
+wait_for 90 "the runner listens again" listening_since "$heard" 1
+systemctl stop node-runner
+wait_for 20 "a container stopped behind node-runner's back is offline" reported '.phase == "offline"'
+heard=$(listening)
+systemctl start node-runner
+wait_for 90 "the runner listens again" listening_since "$heard" 1
+wait_for 20 "and the node is online" reported '.phase == "online"'
+
+echo 401 >"$monitor/status"
+systemctl start node-runner-report.service
+systemctl start node-runner-report.service
+expect "the journal says so once, not at every report" eq "$(journalctl -u node-runner-report -o cat --no-pager | grep -c 'refused this node.s report (HTTP 401)')" 1
+expect "status says so" bash -c "'$nr' status | grep -q 'refused (HTTP 401)'"
+rm -f "$monitor/status"
+systemctl start node-runner-report.service
+
+step "reports: off, and on again without Cloudflare Access"
+expect "set --report off succeeds" "$nr" set --report off
+expect "the key, the timer and what the reports remembered are gone" gone /etc/node-runner/report.key \
+  /etc/systemd/system/node-runner-report.timer /etc/systemd/system/node-runner-report.service /var/lib/node-runner/report
+expect "the address is gone" grep -qx 'REPORT_URL=' /etc/node-runner/node.conf
+expect "status says nothing of reports" not bash -c "'$nr' status | grep -q 'reports  '"
+printf '%s\n' "$key" | "$nr" set --report "$url" --report-key-stdin >"$work/bearer.log" 2>&1
+expect "set --report without an id succeeds" eq "${PIPESTATUS[1]}" 0
+expect "the key goes as a bearer token" grep -qxF "Authorization: Bearer $key" "$(last_request).headers"
+expect "and no Access header" not grep -qi '^CF-Access' "$(last_request).headers"
+
 step "automatic updates are off until they are turned on"
 expect "install set up no update timer" gone /etc/systemd/system/node-runner-update.timer
 expect "set --auto-update on succeeds" "$nr" set --auto-update on
@@ -597,12 +764,14 @@ step "uninstall"
 expect "uninstall succeeds" "$nr" uninstall --yes
 expect "the service is gone" not systemctl cat node-runner.service
 expect "the update timer is gone" not systemctl cat node-runner-update.timer
+expect "the report timer is gone" not systemctl cat node-runner-report.timer
 expect "the container's disk is unmounted" not mountpoint -q "$rootfs"
 expect "its mount is gone" not systemctl is-active --quiet "$mount_unit"
 expect "no files are left" gone /var/lib/node-runner /etc/node-runner /usr/local/sbin/node-runner /usr/local/sbin/node-runner.previous \
   /usr/local/lib/node-runner /run/node-runner /etc/systemd/system/node-runner.service /etc/systemd/system/node-runner-update.service \
   /etc/systemd/system/node-runner-update.timer /etc/systemd/system/node-runner-update.service.d \
-  /etc/systemd/system/node-runner-planned.service "/etc/systemd/system/$mount_unit"
+  /etc/systemd/system/node-runner-planned.service "/etc/systemd/system/$mount_unit" /etc/systemd/system/node-runner-report.service \
+  /etc/systemd/system/node-runner-report.timer
 expect "no pasta is left" eq "$(pasta_count)" 0
 expect "the machine is gone" not machinectl show node-runner
 

@@ -68,7 +68,21 @@ fields with `os_release KEY`.
   generated rules. Seen 1×.
 
 **Associative array keys use `_`: shfmt rewrites `OPT[cpu-list]` to `OPT[cpu - list]`, an arithmetic subscript.**
-- 2026-12-22: every `--token-stdin` and `--cpu-list` lookup read an empty value after formatting. Seen 1×.
+A key that must hold `-` (a runner's instance name) is quoted, `["example-one"]`. A test file that fills an array
+the script declares declares it again (`declare -A OPT F`), or ShellCheck 0.11 takes its keys for variables (SC2154).
+- 2026-12-22: every `--token-stdin` and `--cpu-list` lookup read an empty value after formatting; later the same day
+  shfmt rewrote `REPO_OF=([example-one]=…)` in the report tests, and ShellCheck 0.11 (CI's; 0.9 said nothing) read
+  `F=([phase]=…)` as arithmetic. Seen 1×.
+
+**Feed a function that keeps state with `func < <(cmd)`, never `cmd | func`: a pipeline runs it in a subshell, and
+what it sets is lost.**
+- 2026-12-22: the first unit tests of the report's judge piped the events in and found no faults, though the events
+  were right; `cmd_report` already used process substitution. Seen 1×.
+
+**Tab is whitespace to `read`: with `IFS=$'\t'`, empty fields between tabs merge and the fields after them shift.**
+Lines with empty fields use a separator that is not whitespace (the report's state files use US, `\x1f`).
+- 2026-12-22: found while writing the report's state files, whose value, fix and job fields are often empty.
+  Seen 1×.
 
 **A background job of a non-interactive shell ignores SIGINT: stop it with SIGTERM.** bash sets SIGINT and SIGQUIT to
 ignored for asynchronous commands when job control is off, so the runners the start script starts would never see

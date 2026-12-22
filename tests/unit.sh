@@ -8,6 +8,8 @@ NODE_RUNNER_LIB=1
 # shellcheck source=../node-runner
 . "$here/../node-runner"
 set +e
+# (declared by node-runner; again here, so that ShellCheck reads their keys as keys)
+declare -A OPT F
 
 failed=0 passed=0
 it() { current=$1; }
@@ -361,6 +363,391 @@ eq "$(grep -c '^Options=loop,discard,noatime$' <<<"$mount")" 1
 if command -v systemd-escape >/dev/null; then eq "$(systemd-escape --path --suffix=mount "$ROOTFS")" "$MOUNT_UNIT"; fi
 # (the service's unit, as write_unit writes it: it waits for the image to be mounted)
 eq "$(sed -n '/^write_unit() {/,/^}/p' "$here/../node-runner" | grep -c '^RequiresMountsFor=\$ROOTFS$')" 1
+
+# ---------------------------------------------------------------------------------------------------------------
+# Reports to a monitor (ADR-0007)
+
+it "the monitor's address is https with a plain path; a service token's id is a plain word"
+ok valid_report_url https://monitor.example.com/api/nodes/report
+ok valid_report_url https://127.0.0.1:18443/api/nodes/report
+ok valid_report_url https://monitor.example.com
+no valid_report_url http://monitor.example.com/api/nodes/report
+no valid_report_url 'https://monitor.example.com/api/nodes/report?key=x'
+no valid_report_url 'https://user@monitor.example.com/report'
+no valid_report_url $'https://monitor.example.com/report\nX-Evil: 1'
+ok valid_report_id 0123456789abcdef.access
+no valid_report_id ''
+no valid_report_id 'two words'
+no valid_report_id 'id:with-colon'
+
+it "a report key is 16 to 1024 printable ASCII characters without spaces, so it cannot end its header line"
+ok valid_report_key 0123456789abcdef
+ok valid_report_key "cfast_$(printf 'x%.0s' {1..48})"
+ok valid_report_key "$(printf 'k%.0s' {1..1024})"
+no valid_report_key 0123456789abcde
+no valid_report_key "$(printf 'k%.0s' {1..1025})"
+no valid_report_key '0123456789 abcdef'
+no valid_report_key $'0123456789abcdef\nX-Evil: 1'
+no valid_report_key $'0123456789abcdef\r'
+no valid_report_key 'ключключключключ'
+
+it "the key goes in header lines for curl's standard input: both Access headers with an id, else a bearer token"
+eq "$(report_headers 0123.access s3cret-s3cret-s3cret)" $'CF-Access-Client-Id: 0123.access\nCF-Access-Client-Secret: s3cret-s3cret-s3cret'
+eq "$(report_headers '' s3cret-s3cret-s3cret)" 'Authorization: Bearer s3cret-s3cret-s3cret'
+
+it "the report key is read from standard input, trimmed, into the caller's variable, and a bad one is refused unshown"
+caller_key() {
+  local key
+  OPT=([report_key_stdin]=1)
+  read_report_key key <<<'  cfast_0123456789abcdefABCDEF  '
+  printf '%s' "${key-unset}"
+}
+eq "$(caller_key)" cfast_0123456789abcdefABCDEF
+refused=$( (
+  OPT=([report_key_stdin]=1)
+  read_report_key key <<<'short secret'
+) 2>&1)
+eq "$refused" "$(printf '%serror:%s that does not look like a report key (16 to 1024 printable characters, no spaces)' "$RED" "$RESET")"
+no grep -q 'short secret' <<<"$refused"
+
+it "the report key on the command line is refused, also as --report-key=KEY, and the refusal does not show it"
+refused=$( (parse_options --report-key cfast_0123456789abcdef) 2>&1)
+eq "$refused" "$(printf '%serror:%s the report key is never taken from the command line (it would stay in your shell history); you will be asked for it, or use --report-key-stdin' "$RED" "$RESET")"
+refused=$( (parse_options --report-key=cfast_0123456789abcdef) 2>&1)
+no grep -q cfast_0123456789abcdef <<<"$refused"
+ok grep -q 'never taken from the command line' <<<"$refused"
+
+it "--report and --report-id take values, --report-key-stdin is a flag"
+OPT=() POSITIONAL=()
+parse_options --report https://monitor.example.com/api/nodes/report --report-id=0123.access --report-key-stdin
+eq "${OPT[report]}" https://monitor.example.com/api/nodes/report
+eq "${OPT[report_id]}" 0123.access
+eq "${OPT[report_key_stdin]}" 1
+
+it "a report is JSON in the monitor's format; strings are escaped, cut at 200 bytes, without control characters"
+eq "$(report_json box-node online false 0.5.0 2 4 9 '')" \
+  '{"name":"box-node","phase":"online","working":false,"agent":"node-runner","client":"0.5.0","memoryGb":4,"cpus":2,"diskGb":9,"faults":[]}'
+eq "$(report_json box-node paused true 0.5.0 2 4 none '')" \
+  '{"name":"box-node","phase":"paused","working":true,"agent":"node-runner","client":"0.5.0","memoryGb":4,"cpus":2,"diskGb":null,"faults":[]}'
+eq "$(json_str 'say "hi" \ bye')" '"say \"hi\" \\ bye"'
+eq "$(json_str $'tab\there\x01\x1f')" '"tabhere"'
+eq "$(json_str "$(printf 'n%.0s' {1..300})")" "\"$(printf 'n%.0s' {1..200})\""
+eq "$(fault_json disk down full 2026-12-22T12:00:00.000Z 1 96 resources '')" \
+  '{"kind":"disk","level":"down","cause":"full","since":"2026-12-22T12:00:00.000Z","count":1,"value":96,"detail":null,"job":null,"fix":"resources"}'
+eq "$(fault_json cutoff attention now 2026-12-22T12:00:00.000Z 2 '' '' "$(job_json OWNER/REPO 'build (ubuntu)')")" \
+  '{"kind":"cutoff","level":"attention","cause":"now","since":"2026-12-22T12:00:00.000Z","count":2,"value":null,"detail":null,"job":{"repo":"OWNER/REPO","workflow":"","name":"build (ubuntu)","url":null},"fix":null}'
+if command -v jq >/dev/null; then
+  report=$(report_json 'odd "name"' online false 0.5.0 2 4 9 "$(fault_json clock attention computer 2026-12-22T12:00:00.000Z 1 -75 time '')")
+  json_ok() { jq -e "$1" >/dev/null 2>&1 <<<"$2"; }
+  ok json_ok '.name == "odd \"name\"" and (.faults | length == 1) and .faults[0].value == -75' "$report"
+fi
+
+it "the phase comes from the command at work, a change that waits for the job, and the service's state"
+eq "$(report_phase install 0 0 0)" setting_up
+eq "$(report_phase register 0 1 1)" setting_up
+eq "$(report_phase upgrade 0 0 1)" upgrading
+eq "$(report_phase update 0 1 1)" updating
+eq "$(report_phase unregister 0 1 1)" removing
+eq "$(report_phase uninstall 0 1 1)" removing
+eq "$(report_phase '' 1 1 1)" draining
+eq "$(report_phase _apply-planned 1 0 1)" draining
+eq "$(report_phase pause 0 1 1)" draining
+eq "$(report_phase pause 0 0 0)" paused
+eq "$(report_phase set 0 1 1)" online
+eq "$(report_phase '' 0 1 1)" online
+eq "$(report_phase '' 0 0 1)" offline
+eq "$(report_phase '' 0 0 0)" paused
+
+it "a repository's URL names it, an organization's does not; a Runner.Worker's path names its registration"
+eq "$(repo_of https://github.com/OWNER/REPO)" OWNER/REPO
+eq "$(repo_of https://github.com/an-org)" ''
+eq "$(worker_instance /opt/actions-runner/example-one/bin/Runner.Worker)" example-one
+eq "$(worker_instance /opt/actions-runner/example-one/bin.2.340.0/Runner.Worker)" example-one
+eq "$(worker_instance bin/Runner.Worker)" ''
+eq "$(worker_instance /opt/actions-runner/example-one/bin/Runner.Listener)" ''
+eq "$(worker_instance /tmp/opt/actions-runner/x/bin/Runner.Worker)" ''
+
+it "the runners' words, jobs and stops in the container's journal become events"
+eq "$(
+  awk "$RUNNER_EVENTS_AWK" <<'EOF'
+1766404800.123456 box node-runner[5]: √ Connected to GitHub
+1766404801.5 box node-runner[5]: 2026-12-22 12:00:01Z: Listening for Jobs
+1766404802 box node-runner[5]: 2026-12-22 12:00:02Z: Running job: build (ubuntu, 24)
+1766404803 box node-runner[5]: 2026-12-22 12:00:03Z: Job build (ubuntu, 24) completed with result: Succeeded
+1766404804 box node-runner[5]: 2026-12-22 12:00:04Z: Runner connect error: The HTTP request timed out. Retrying until reconnected.
+1766404805 box node-runner[5]: 2026-12-22 12:00:05Z: Runner reconnected.
+1766404806 box systemd[1]: Started node-runner.service - node-runner: GitHub Actions runner container.
+1766404807 box node-runner[5]: Runner registration has been deleted from the server, please re-configure.
+1766404808 box node-runner[5]: Runner is not configured.
+1766404809 box node-runner[5]: node-runner: the runner in /opt/actions-runner/one/ is no longer registered
+1766404810 box node-runner[5]: The runner's clock may be out of sync with the server time.
+1766404811 box node-runner[5]: node-runner: the runner in /opt/actions-runner/one/ took another job as it stopped; that job is stopped too, re-run it on GitHub
+1766404812 box node-runner[5]: Current runner version: '2.339.1'
+EOF
+)" "1766404800 word ok
+1766404801 word ok
+1766404802 job build (ubuntu, 24)
+1766404803 done
+1766404804 word network
+1766404805 word ok
+1766404806 word starting
+1766404807 word deleted
+1766404808 word unconfigured
+1766404809 word unconfigured
+1766404810 word clock
+1766404811 cut drain"
+
+it "the kernel's memory kills count when the cap hit is the container's or one below it, and not otherwise"
+eq "$(
+  awk -v cg=/machine.slice/node-runner.service "$OOM_KILLS_AWK" <<'EOF'
+1766404900.1 box kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/machine.slice/node-runner.service,task_memcg=/machine.slice/node-runner.service/payload,task=tail,pid=12,uid=1001
+1766404901.1 box kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/machine.slice/node-runner.service/payload,task_memcg=/machine.slice/node-runner.service/payload,task=node,pid=13,uid=1001
+1766404902.1 box kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/machine.slice/node-runner.service-other,task_memcg=/machine.slice/node-runner.service-other,task=x,pid=14,uid=0
+1766404903.1 box kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/user.slice,task_memcg=/user.slice/user-1000.slice,task=y,pid=15,uid=1000
+1766404904.1 box kernel: Memory cgroup out of memory: Killed process 12 (tail) total-vm:3145728kB
+EOF
+)" "1766404900 kill
+1766404901 kill"
+
+it "the report runs as a oneshot service, only while the key is kept, every 30 s from a second after boot"
+unit=$(report_service_text)
+eq "$(grep -c "^ConditionPathExists=$REPORT_KEY$" <<<"$unit")" 1
+eq "$(grep -c "^ExecStart=$BIN _report$" <<<"$unit")" 1
+eq "$(grep -c '^Type=oneshot$' <<<"$unit")" 1
+unit=$(report_timer_text)
+eq "$(grep -c '^OnActiveSec=1s$' <<<"$unit")" 1
+eq "$(grep -c '^OnUnitActiveSec=30s$' <<<"$unit")" 1
+eq "$(grep -c '^WantedBy=timers.target$' <<<"$unit")" 1
+
+# The judge, fed with facts and events as a run of _report gathers them (one registration, 4 GB, a capped disk)
+declare -A NODE=([MEMORY_GB]=4 [UPKEEP]=$UPKEEP)
+declare -A REPO_OF=(["example-one"]=OWNER/REPO)
+fresh() {
+  S=() HITS=() CUTS=() RESTARTS=()
+  T=1766400000
+}
+facts() { F=([phase]=online [working]=0 [percent]=40 [capped]=1 [free_mb]=50000 [room_mb]=1000 [restarts]=0 [upkeep]=$UPKEEP [memory]=4 [oom]=0); }
+# judge SECONDS [EVENTS]: a run that many seconds after T, with the facts as F holds them and the events given (their
+# times in seconds after T, too)
+judge() {
+  NOW=$((T + $1))
+  report_judge < <(printf '%s' "${2-}" | while read -r t rest; do printf '%s %s\n' "$((T + t))" "$rest"; done)
+}
+# The start of the spell of the fault of kind $1 (seconds on this machine's clock)
+since_of() {
+  local _r since kind
+  for line in "${FAULT_LINES[@]}"; do
+    IFS=$US read -r _r since kind _ <<<"$line"
+    if [[ $kind == "$1" ]]; then printf '%s' "$since"; fi
+  done
+}
+# The faults found, one per line: level kind cause count value fix job, down first, then the newest
+found() {
+  local _r since kind level cause count value fix name repo
+  ((${#FAULT_LINES[@]})) || return 0
+  printf '%s\n' "${FAULT_LINES[@]}" | LC_ALL=C sort -t "$US" -k1,1n -k2,2nr |
+    while IFS=$US read -r _r since kind level cause count value fix name repo; do
+      printf '%s %s %s %s %s %s %s\n' "$level" "$kind" "$cause" "$count" "${value:--}" "${fix:--}" "${name:+$repo:$name}"
+    done
+}
+
+it "a node with nothing wrong reports no fault"
+fresh
+facts
+judge 0
+eq "$(found)" ''
+
+it "a job memory ran out in is named, once however often it ran out, and counts from its first kill"
+fresh
+facts
+judge 30 $'10 job build (ubuntu)\n20 kill\n21 kill\n'
+eq "$(found)" 'attention memory oom 1 4 resources OWNER/REPO:build (ubuntu)'
+eq "$(since_of memory)" $((T + 20))
+judge 60 $'40 done\n45 job test\n50 kill\n'
+eq "$(found)" 'attention memory oom 2 4 resources OWNER/REPO:test'
+
+it "the memory fault clears after five more jobs, after a day, or once the memory is raised above what the job had"
+fresh
+facts
+judge 30 $'10 job build\n20 kill\n'
+judge 60 $'31 job a\n32 job b\n33 job c\n34 job d\n'
+eq "$(found)" 'attention memory oom 1 4 resources OWNER/REPO:build'
+judge 90 $'61 job e\n'
+eq "$(found)" ''
+fresh
+facts
+judge 30 $'10 job build\n20 kill\n'
+F[memory]=5
+judge 60
+eq "$(found)" ''
+fresh
+facts
+judge 30 $'10 job build\n20 kill\n'
+judge 86419
+eq "$(found)" 'attention memory oom 1 4 resources OWNER/REPO:build'
+judge 86420
+eq "$(found)" ''
+
+it "kills the cgroup counted and the kernel's log did not show count as one, now, for the job that runs"
+fresh
+facts
+judge 30 $'10 job build\n'
+F[oom]=2
+judge 60
+eq "$(found)" 'attention memory oom 1 4 resources OWNER/REPO:build'
+eq "$(since_of memory)" $((T + 60))
+
+it "the disk counts between jobs: attention from 85%, down from 95%; a run during a job keeps the last verdict"
+fresh
+facts
+F[percent]=90
+judge 0
+eq "$(found)" 'attention disk full 1 90 resources '
+F[percent]=96
+judge 30
+eq "$(found)" 'down disk full 1 96 resources '
+F[percent]=30 F[working]=1
+judge 60
+eq "$(found)" 'down disk full 1 96 resources '
+F[working]=0
+judge 90
+eq "$(found)" ''
+facts
+F[percent]=90 F[capped]=0
+judge 120
+eq "$(found)" 'attention disk full 1 90 - '
+
+it "a sparse image that could outgrow what this machine's disk has free, under 10 GB, needs attention"
+fresh
+facts
+F[free_mb]=5000 F[room_mb]=20000
+judge 0
+eq "$(found)" 'attention disk drive 1 4.9 - '
+F[room_mb]=4000
+judge 30
+eq "$(found)" ''
+F[free_mb]=20000 F[room_mb]=90000
+judge 60
+eq "$(found)" ''
+
+it "a deleted or unconfigured registration is down, and explains the service's state, which then has no fault"
+fresh
+facts
+F[phase]=offline
+judge 0 $'1 word deleted\n'
+eq "$(found)" 'down registration deleted 1 - setup '
+judge 300
+eq "$(found)" 'down registration deleted 1 - setup '
+judge 330 $'310 word starting\n'
+eq "$(found)" ''
+
+it "a container that should run is down once it has been stopped for two minutes"
+fresh
+facts
+F[phase]=offline
+judge 0
+judge 90
+eq "$(found)" ''
+judge 120
+eq "$(found)" 'down service stopped 1 - restart '
+F[phase]=paused
+judge 150
+eq "$(found)" ''
+
+it "a container systemd restarted three times within ten minutes is down; older restarts do not count"
+fresh
+facts
+for i in 0 1 2; do
+  F[restarts]=$i
+  judge $((i * 60))
+done
+eq "$(found)" ''
+F[restarts]=3
+judge 180
+eq "$(found)" 'down service crashing 3 - restart '
+F[restarts]=3
+judge 840
+eq "$(found)" ''
+fresh
+facts
+F[restarts]=5
+judge 0
+F[restarts]=0
+judge 30
+F[restarts]=2
+judge 60
+eq "$(found)" ''
+
+it "a runner that cannot reach GitHub for a minute while the container runs is down, until it reconnects"
+fresh
+facts
+judge 30 $'10 word network\n'
+eq "$(found)" ''
+judge 70
+eq "$(found)" 'down network connect 1 - check '
+eq "$(since_of network)" $((T + 10))
+F[phase]=draining
+judge 100
+eq "$(found)" ''
+F[phase]=online
+judge 130 $'120 word ok\n'
+eq "$(found)" ''
+
+it "a clock a minute or more off the monitor's needs attention; GitHub refusing the runner for it is down"
+fresh
+facts
+F[skew]=-75
+judge 0
+eq "$(found)" 'attention clock computer 1 -75 time '
+F[skew]=59
+judge 30
+eq "$(found)" ''
+F[skew]=400
+judge 60 $'50 word clock\n'
+eq "$(found)" 'down clock runner 1 400 time '
+
+it "a container set up by an older node-runner needs attention, with the upkeep it lacks"
+fresh
+facts
+F[upkeep]=$((UPKEEP - 1))
+judge 0
+eq "$(found)" "attention outdated upkeep 1 $UPKEEP restart "
+
+it "a job cut off stays for a day, with the latest job and why it was cut off"
+fresh
+facts
+judge 30 $'10 job build\n20 cut now\n21 done\n'
+eq "$(found)" 'attention cutoff now 1 - - OWNER/REPO:build'
+judge 60 $'40 job test\n50 cut drain\n'
+eq "$(found)" 'attention cutoff drain 2 - - OWNER/REPO:test'
+judge 86440
+eq "$(found)" 'attention cutoff drain 1 - - OWNER/REPO:test'
+judge 86460
+eq "$(found)" ''
+
+it "a gap of more than 5 minutes between runs starts the spells anew"
+fresh
+facts
+F[phase]=offline
+judge 0
+judge 400
+eq "$(found)" ''
+judge 520
+eq "$(found)" 'down service stopped 1 - restart '
+
+it "the report's faults: down first, then the newest; times as the monitor's clock has them"
+fresh
+facts
+F[percent]=90
+judge 30 $'10 job build\n20 kill\n'
+F[skew]=-120 F[phase]=offline
+judge 60
+judge 200
+faults_json
+if command -v jq >/dev/null; then
+  eq "$(jq -r 'map(.kind) | join(" ")' <<<"[$FAULTS_JSON]")" 'service clock disk memory'
+  eq "$(jq -r '.[0].since' <<<"[$FAULTS_JSON]")" "$(date -u -d "@$((T + 60 + 120))" +%Y-%m-%dT%H:%M:%S.000Z)"
+fi
 
 rm -rf "$tmp"
 printf '%s passed, %s failed\n' "$passed" "$failed"

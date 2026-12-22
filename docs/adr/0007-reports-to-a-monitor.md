@@ -1,6 +1,6 @@
 # ADR-0007: Reports to a monitor, off by default, with a key that can only report
 
-- Status: proposed
+- Status: accepted
 
 ## Context
 
@@ -26,6 +26,7 @@ application for that path, and it can be revoked at Access at any time.
      `--report-key-stdin` reads the key from standard input instead.
    - It sends a first report at once. Reporting turns on only if the monitor accepts that report; otherwise the
      command says how it was answered and changes nothing.
+   - `set --report` changes nothing else; it refuses other `set` options beside it.
    - `set --report off` turns reporting off and deletes the key, and so does `uninstall`.
    - `status` says where reports go, when the last one went, and how it was answered.
    - There is no `--report-key` option: the installer refuses it, as it refuses `--token` (ADR-0003).
@@ -39,7 +40,7 @@ application for that path, and it can be revoked at Access at any time.
      `-`. Both are checked before use, so neither can add a header line.
 3. **Where the key is kept.**
    - In `/etc/node-runner/report.key`, mode 0600, owned by root. It is written to a temporary file in the same
-     directory under umask 077, then renamed into place.
+     directory, which `mktemp` makes 0600, then renamed into place.
    - Never on a command line: curl reads the header lines from its standard input (`-H @-`, curl 7.55 and later;
      Ubuntu 24.04 has 8.5).
    - Never in a log, in the journal or in `status`.
@@ -47,33 +48,49 @@ application for that path, and it can be revoked at Access at any time.
      the key.
 4. **What a report holds: flags and counters only, in the monitor's format.**
    - `name`: the runner's name as registered with GitHub.
-   - `phase`: one of `online`, `paused`, `offline`, `draining`, `upgrading`, `updating` or `removing`.
+   - `phase`: one of `setting_up` (install, register), `online`, `paused`, `offline`, `draining` (a drain, or a
+     change that waits for the running job), `upgrading`, `updating` or `removing` (unregister, uninstall).
    - `working`: whether a job runs.
-   - `agent` and `client`: `node-runner` and its version.
+   - `agent` and `client`: `node-runner` and its version. The agent tells the monitor which fixes to suggest: a
+     Linux machine has no Windows, WSL or sandbox to restart.
    - `cpus`, `memoryGb`, `diskGb`: the limits (`diskGb` is null without a cap).
-   - `faults`: the faults found (item 6).
+   - `faults`: the faults found (item 6). Each has its kind, level, cause, the start of its spell, a count, a value
+     where one fits (the memory a job had, the disk's percentage, the clock's offset), and the fix the monitor
+     should suggest. `detail` is always null. A fault that hit a job names it: the job's name as the runner logs it
+     (`Running job: NAME`) and the repository of its registration. With several registrations, the repository is
+     the one whose runner was busy; it is empty when that cannot be told.
 
-   A report holds no log lines, file paths, addresses, host name or token, and nothing about the machine beyond the
-   limits. A machine whose runners are registered under several names sends one report per name. Several
+   A report holds none of the runners' own words, and no file paths, addresses, host name or token, and nothing
+   about the machine beyond the limits. A machine whose runners are registered under several names sends one report per name. Several
    registrations under one name send one report.
 5. **How it is sent.**
    - A timer on the machine (`node-runner-report.timer`) runs `node-runner _report` as root every 30 s, and once
      after boot. It runs on the machine's own network, never in the container.
    - Each run sends one HTTPS POST per name, with `--proto =https`, at most 10 s, no redirects followed, and through
      `--proxy` when the node has one.
-   - One more report goes right after a change worth showing: `pause`, `resume`, `set`, a drain, an upgrade.
+   - One more report goes right after a change worth showing: `register`, `unregister`, `pause`, `resume`, `set`,
+     a drain, `upgrade`, and a planned change made.
    - A failed report is not retried before the next run.
    - Nothing in the answer is acted on. The answer's `Team-Time` header (the monitor's clock) is read for the clock
      check (item 6); the rest is ignored. Remote changes of the limits, if they come, need a switch of their own
      and an ADR of their own.
 6. **The faults node-runner finds.**
    - The kinds, levels and thresholds are those of the monitor's other nodes. Each fault's time is when its spell
-     began, kept in `/var/lib/node-runner/report/` (root only).
-   - **memory**, attention: the container's `memory.events` counts an OOM kill. The kernel's log (`journalctl -k`)
-     says when it happened, and the runners' job logs say which job it hit. The fault stays while that job is among
-     the newest five, for a day at most, and until the memory is raised above what the job had.
-   - **disk**, attention at 85% of the cap between jobs, and down at 95%. Also attention when the filesystem under
-     the sparse image has less than 10 GB free and the image could still grow past that (ADR-0006).
+     began. What the runs remember (the spells, journal cursors, recent kills and cut-off jobs) is kept in
+     `/var/lib/node-runner/report/` (root only). A spell starts anew after more than five minutes without a run.
+   - The facts come from what the machine keeps itself: systemd's state of the container, the container service's
+     journal (the runners' output), the kernel's log, the container's cgroup, and the disks' free space. A run
+     reads none of the container's files, which a job could point anywhere. The first run after reporting is
+     turned on reads the last ten minutes of the journals, so a fault from just before shows.
+   - Times go out in the monitor's clock: the machine's, less the offset that the last answer's `Team-Time` showed.
+   - **memory**, attention: the kernel's log (`journalctl -k`) shows a kill for memory in the container's cgroup,
+     and when; the container's `memory.events` counter catches a kill the log missed. The runners' lines in the
+     service's journal (`Running job: NAME`, `Job NAME completed`) say which job ran then. A job counts once
+     however often it ran out. The fault stays while a job it hit is among the newest five, for a day at most, and
+     until the memory is raised above what that job had.
+   - **disk**, attention at 85% of the container's disk between jobs, and down at 95% (the cap's image, or without
+     a cap the machine's disk the container lives on). Also attention when the filesystem under the sparse image
+     has less than 10 GB free and the image could still grow past that (ADR-0006).
    - **network**, down: for a minute or more the runner has said that it cannot reach GitHub
      (`Runner connect error`) while the container runs.
    - **service**, down: the container has been stopped for two minutes while it is enabled and nothing of
@@ -82,8 +99,8 @@ application for that path, and it can be revoked at Access at any time.
    - **clock**, down when GitHub refused the runner for its clock. Attention when the machine's clock is a minute or
      more off the monitor's (the container shares the machine's clock).
    - **outdated**, attention: the container's setup is older than node-runner (`node-runner upgrade` is due).
-   - **cut-off job**, attention, for a day: node-runner stopped a running job, through `--now` or because a job
-     slipped in during a drain.
+   - **cut-off job**, attention, for a day: node-runner stopped a running job, through `--now` (cause `now`) or
+     because a job slipped in during a drain (cause `drain`). The fault counts them and names the latest.
    - `status` lists the faults of the last report, as the monitor shows them.
 
 ## Consequences
@@ -98,5 +115,10 @@ application for that path, and it can be revoked at Access at any time.
   as old, and after a day it shows GitHub's state alone. A new key is set with `set --report` again.
 - Each runner name costs one small HTTPS request every 30 s.
 - Faults are judged only while reporting is on, because the judging is part of `_report`.
-- The end-to-end test reports to a local HTTPS listener. It checks every field, and it checks that the key appears
-  in no file but `report.key`, in no journal line and in no process's arguments.
+- A job can write lines that look like the runner's to the container's output, which is the journal the runs read.
+  It could so make the reports show a fault that is not there, clear one, or name another job. It cannot read the
+  key, reach the monitor as this machine, or change what the monitor shows of other machines. Jobs come from the
+  repositories the node serves, whose people the owner already lets run code here (ADR-0002).
+- The end-to-end test reports to a local HTTPS listener. It checks every field and each fault it can bring about
+  (memory, disk, network, registration, clock, outdated, cut-off job), the phases, a refused report, and that the
+  key appears in no file but `report.key`, in no journal line, and in no process's arguments or environment.

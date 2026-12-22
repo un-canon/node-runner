@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION=0.4.0
+readonly VERSION=0.5.0
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
 readonly UPKEEP=3
 # The first upkeep whose container stops taking jobs when asked (start_script: SIGUSR1, SIGUSR2)
@@ -46,6 +46,29 @@ readonly UPDATE_UNIT=node-runner-update
 # A change that waits for the running job to finish (set), and the service that makes it then
 readonly PLANNED=$CONF_DIR/planned.conf
 readonly PLANNED_UNIT=node-runner-planned
+# Reports to a monitor (set --report; ADR-0007): the key, the only secret node-runner keeps; what the reports remember
+# between runs; and the timer that sends them, every REPORT_EVERY seconds
+readonly REPORT_KEY=$CONF_DIR/report.key
+readonly REPORT_DIR=$STATE_DIR/report
+readonly REPORT_UNIT=node-runner-report
+readonly REPORT_EVERY=30
+# The faults' thresholds, the monitor's for its other nodes (ADR-0007 item 6): the disk's use between jobs (percent);
+# the machine's disk under a sparse image (GB free); how long the runner may say it cannot reach GitHub, and the
+# container be stopped, before that is a fault (s); restarts within a window (s); the clock's skew (s); how many newer
+# jobs, and how long (s), a job that ran out of memory counts; and a gap between runs (s) that starts the spells anew
+readonly DISK_ATTENTION_PERCENT=85
+readonly DISK_DOWN_PERCENT=95
+readonly DRIVE_LOW_GB=10
+readonly NETWORK_DOWN_S=60
+readonly SERVICE_DOWN_S=120
+readonly CRASH_RESTARTS=3
+readonly CRASH_WINDOW_S=600
+readonly CLOCK_OFF_S=60
+readonly MEMORY_JOBS=5
+readonly FAULT_DAY_S=86400
+readonly REPORT_GAP_S=300
+# Separates the fields of the reports' own records (a character no job name or runner word holds)
+readonly US=$'\x1f'
 # Held by the command that is changing the node (lock_node)
 readonly LOCK_FILE=/run/node-runner.lock
 # Inside the container: the start script and job hooks, the runner user, and where runners live
@@ -116,6 +139,16 @@ valid_labels() { [[ -z $1 || $1 =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]; }
 # Registration and removal tokens are short-lived and alphanumeric
 valid_token() { [[ $1 =~ ^[A-Za-z0-9]{20,200}$ ]]; }
 is_uint() { [[ $1 =~ ^[1-9][0-9]*$ ]]; }
+
+# Reports (ADR-0007): the monitor's address (https, a host, an optional port, a plain path); a Cloudflare Access
+# service token's Client ID (not a secret); and the key: printable ASCII without spaces, so it can neither end its
+# header line nor start another (in the C locale, so that no other character falls in the range)
+valid_report_url() { [[ $1 =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%/-]*)?$ ]]; }
+valid_report_id() { [[ $1 =~ ^[A-Za-z0-9._-]{1,200}$ ]]; }
+valid_report_key() {
+  local LC_ALL=C
+  [[ $1 =~ ^[!-~]{16,1024}$ ]]
+}
 
 # Expands a CPU list such as "0-3,8,10-11" into one number per line
 expand_cpus() {
@@ -351,6 +384,129 @@ version_newer() {
 script_version() { sed -n 's/^readonly VERSION=\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
 script_upkeep() { sed -n 's/^readonly UPKEEP=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
 
+# Reports (ADR-0007). The report's credentials as header lines, for curl to read on its standard input (-H @-), so
+# that the key is never on a command line: a Cloudflare Access service token ($1 its Client ID, $2 its Client
+# Secret), or with no id the key as a bearer token.
+report_headers() {
+  if [[ -n $1 ]]; then
+    printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' "$1" "$2"
+  else
+    printf 'Authorization: Bearer %s\n' "$2"
+  fi
+}
+
+# $1 as a JSON string: at most 200 bytes, backslashes and quotes escaped, control characters dropped
+json_str() {
+  local LC_ALL=C s
+  s=${1:0:200}
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '"%s"' "$(printf '%s' "$s" | tr -d '\000-\037')"
+}
+
+# One fault in the monitor's format (NodeFault): kind level cause since count value fix job. value, fix and job may
+# be empty (null); job is job_json's. detail is always null: a report holds none of the runners' own words.
+fault_json() {
+  local fix=null
+  [[ -z $7 ]] || fix="\"$7\""
+  printf '{"kind":"%s","level":"%s","cause":"%s","since":"%s","count":%s,"value":%s,"detail":null,"job":%s,"fix":%s}' \
+    "$1" "$2" "$3" "$4" "$5" "${6:-null}" "${8:-null}" "$fix"
+}
+
+# The job a fault hit (NodeFaultJob): its repository and its name; the runners' words name no workflow and no link
+job_json() { printf '{"repo":%s,"workflow":"","name":%s,"url":null}' "$(json_str "$1")" "$(json_str "$2")"; }
+
+# A report in the monitor's format (NodeReport): name phase working version cpus memory disk faults. The disk is null
+# without a cap; faults are fault_json objects joined by commas.
+report_json() {
+  local disk=null
+  [[ ! $7 =~ ^[0-9]+$ ]] || disk=$7
+  printf '{"name":%s,"phase":"%s","working":%s,"agent":"node-runner","client":"%s","memoryGb":%s,"cpus":%s,"diskGb":%s,"faults":[%s]}' \
+    "$(json_str "$1")" "$2" "$3" "$4" "${6:-null}" "${5:-null}" "$disk" "$8"
+}
+
+# The node's phase in a report: from the node-runner command that holds the lock (if any), whether a change waits for
+# the running job (1), whether the container runs (1), and whether it starts at boot (1)
+report_phase() {
+  case $1 in
+    install | register) echo setting_up ;;
+    upgrade) echo upgrading ;;
+    update) echo updating ;;
+    unregister | uninstall) echo removing ;;
+    *)
+      if [[ $2 == 1 || ($1 == pause && $3 == 1) ]]; then
+        echo draining
+      elif [[ $3 == 1 ]]; then
+        echo online
+      elif [[ $4 == 1 ]]; then
+        echo offline
+      else
+        echo paused
+      fi
+      ;;
+  esac
+}
+
+# owner/repo of a repository's URL; nothing for an organization's
+repo_of() {
+  if [[ $1 =~ ^https://[^/]+/([^/]+/[^/]+)$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+}
+
+# The registration (its instance) a job's Runner.Worker runs for, from the path it was started by: the runner's bin/,
+# or bin.VERSION/ after GitHub's runner updated itself; nothing for any other path
+worker_instance() {
+  if [[ $1 =~ ^$RUNNERS_HOME/([A-Za-z0-9._-]+)/bin(\.[0-9.]+)?/Runner\.Worker$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+}
+
+# The monitor's answer (an HTTP status; 000 for none) in words, for status
+answer_text() {
+  case $1 in
+    2??) printf 'accepted (HTTP %s)' "$1" ;;
+    000 | '') printf 'no answer' ;;
+    *) printf 'refused (HTTP %s)' "$1" ;;
+  esac
+}
+
+# What the runners said in the container's journal (journalctl -o short-unix: the time in seconds first), as events
+# for the reports: "TIME word STATE" when a runner said something about its connection (starting, ok, network,
+# deleted, unconfigured, clock; starting: systemd started the container), "TIME job NAME" when a job started,
+# "TIME done" when it ended, and "TIME cut drain" when a job that slipped into a drain was stopped. The words are
+# runner 2.339.1's, and the start script's.
+readonly RUNNER_EVENTS_AWK='{ t = int($1) }
+/Started node-runner\.service/ { print t " word starting"; next }
+/registration has been deleted from the server|no longer exists on the server/ { print t " word deleted"; next }
+/Runner is not configured\.|is no longer registered/ { print t " word unconfigured"; next }
+/Runner connect error: / { print t " word network"; next }
+/may be out of sync with the server time/ { print t " word clock"; next }
+/Connected to GitHub|Listening for Jobs|Runner reconnected\./ { print t " word ok"; next }
+/: Running job: / { s = $0; sub(/.*: Running job: /, "", s); print t " job " s; next }
+/: Job .* completed with result: / { print t " done"; next }
+/took another job as it stopped/ { print t " cut drain" }'
+
+# The kernel's kills for memory in the cgroup cg or one below it (journalctl -k -o short-unix), as "TIME kill"
+readonly OOM_KILLS_AWK='index($0, "oom-kill:") {
+  i = index($0, "oom_memcg=" cg); if (!i) next
+  c = substr($0, i + 10 + length(cg), 1); if (c == "," || c == "/" || c == "") print int($1) " kill" }'
+
+# A fault in words, for status: kind cause value count
+fault_text() {
+  case $1:$2 in
+    memory:oom) printf 'a job ran out of its %s GB of memory' "$3" ;;
+    disk:full) printf "the container's disk is %s%% full" "$3" ;;
+    disk:drive) printf "this machine's disk has %s GB free, and the container's can still grow" "$3" ;;
+    network:connect) printf 'the runner cannot reach GitHub' ;;
+    service:stopped) printf 'the container has stopped' ;;
+    service:crashing) printf 'the container restarted %s times in 10 minutes' "$4" ;;
+    registration:deleted) printf 'GitHub deleted the registration' ;;
+    registration:unconfigured) printf 'a runner is no longer registered' ;;
+    clock:runner) printf "GitHub refused the runner for this machine's clock" ;;
+    clock:computer) printf "this machine's clock is %s s off the monitor's" "$3" ;;
+    outdated:upkeep) printf "the container's setup is older than node-runner (sudo node-runner upgrade)" ;;
+    cutoff:*) printf '%s running job(s) stopped in the last day' "$4" ;;
+    *) printf '%s %s' "$1" "$2" ;;
+  esac
+}
+
 # wget's settings for debootstrap, which downloads with it: IPv4 first, because some networks give machines an IPv6
 # path that stalls and wget, unlike apt and curl, does not fall back by itself; and timeouts, so that a stalled
 # download is retried (and resumed) instead of hanging
@@ -441,6 +597,40 @@ WantedBy=multi-user.target
 UNIT
 }
 
+# The units that send reports to a monitor (set --report): a service that sends one round, and a timer that starts it
+# every REPORT_EVERY seconds, from a second after boot
+report_service_text() {
+  cat <<UNIT
+# Written by node-runner (https://github.com/un-canon/node-runner); turn it off with \`node-runner set --report off\`.
+[Unit]
+Description=node-runner: report this node to its monitor
+Documentation=https://github.com/un-canon/node-runner
+ConditionPathExists=$REPORT_KEY
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+Nice=10
+ExecStart=$BIN _report
+UNIT
+}
+report_timer_text() {
+  cat <<UNIT
+# Written by node-runner (https://github.com/un-canon/node-runner); turn it off with \`node-runner set --report off\`.
+[Unit]
+Description=node-runner: report this node to its monitor every $REPORT_EVERY s
+Documentation=https://github.com/un-canon/node-runner
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=${REPORT_EVERY}s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+
 # ---------------------------------------------------------------------------------------------------------------
 # Configuration (/etc/node-runner/node.conf and one file per registration in /etc/node-runner/runners/). Plain
 # KEY=VALUE lines, read without evaluating them. Nothing secret is ever written here.
@@ -466,7 +656,7 @@ conf_write() {
   mv "$tmp" "$file"
 }
 
-readonly NODE_KEYS=(CPUS CORES CPU_LIST MEMORY_GB DISK_GB PROXY ALLOW MIRROR SECURITY_MIRROR PACKAGES EXTRA_PACKAGES AUTO_UPDATE UPKEEP INSTALLED)
+readonly NODE_KEYS=(CPUS CORES CPU_LIST MEMORY_GB DISK_GB PROXY ALLOW MIRROR SECURITY_MIRROR PACKAGES EXTRA_PACKAGES AUTO_UPDATE UPKEEP INSTALLED REPORT_URL REPORT_ID)
 readonly RUNNER_KEYS=(URL NAME LABELS GROUP REGISTERED)
 
 load_node() {
@@ -836,7 +1026,10 @@ payload_pid() {
 # --now: then the caller stops the container, and the runner cancels its job. $1 says why, instead of the usual line.
 # Ctrl+C stops waiting, and the runners take jobs again.
 drain_node() {
-  [[ ${OPT[now]-} == 1 ]] && return 0
+  if [[ ${OPT[now]-} == 1 ]]; then
+    note_cutoff
+    return 0
+  fi
   systemctl is-active --quiet "$UNIT" || return 0
   local upkeep payload
   upkeep=$(sed -n 's/^UPKEEP=//p' "$CONF" 2>/dev/null)
@@ -850,6 +1043,7 @@ drain_node() {
   kill -USR1 "$payload"
   if busy; then
     say "A job is running; the runner takes no new job and stops once it has finished (Ctrl+C to stop waiting, or pass --now to stop the job at once)."
+    report_soon
   fi
   trap 'drain_cancel "$payload"' INT TERM HUP
   local idle=0
@@ -981,6 +1175,7 @@ cmd_apply_planned() {
   say "node-runner: made the planned change: $what"
   # not start_node: at boot the container waits for this service to finish
   if systemctl is-enabled --quiet "$UNIT"; then systemctl start --no-block "$UNIT" || true; fi
+  report_soon
 }
 
 write_unit() {
@@ -1045,6 +1240,7 @@ WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
   write_update_units
+  write_report_units
 }
 
 # Writes and starts the daily update's timer when automatic updates are on; removes it when they are off
@@ -1522,6 +1718,564 @@ start_node() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# Reports to a monitor (ADR-0007). `set --report` turns them on; the report timer then runs `node-runner _report`
+# every REPORT_EVERY seconds. It runs on the machine, as root, and reads only what the machine keeps itself: systemd's
+# state, the journal, the container's cgroup and the disks' free space. It reads none of the container's files, which
+# a job could point anywhere.
+
+# Reports are on while the key is kept
+reporting() { [[ -f $REPORT_KEY ]]; }
+
+# A report goes soon, after a change worth showing; it runs by itself, as this command ends
+report_soon() {
+  reporting || return 0
+  systemctl start --no-block "$REPORT_UNIT.service" 2>/dev/null || true
+}
+
+# Notes a running job that --now cuts off, for the reports' cut-off fault
+note_cutoff() {
+  reporting && [[ -d $REPORT_DIR ]] && systemctl is-active --quiet "$UNIT" && busy || return 0
+  printf '%s cut now\n' "$(date +%s)" >>"$REPORT_DIR/events"
+}
+
+# Writes the report's units while reports are on, and removes them when they are off
+write_report_units() {
+  local service=/etc/systemd/system/$REPORT_UNIT.service timer=/etc/systemd/system/$REPORT_UNIT.timer
+  if reporting && [[ -n ${NODE[REPORT_URL]-} ]]; then
+    report_service_text >"$service"
+    report_timer_text >"$timer"
+    systemctl daemon-reload
+    systemctl enable --now --quiet "$REPORT_UNIT.timer"
+  elif [[ -e $service || -e $timer ]]; then
+    systemctl disable --now --quiet "$REPORT_UNIT.timer" 2>/dev/null || true
+    systemctl stop "$REPORT_UNIT.service" 2>/dev/null || true
+    rm -f "$service" "$timer"
+    systemctl daemon-reload
+  fi
+}
+
+# Turns reports off: the key goes, the units go, and so does what the reports remembered
+report_off() {
+  rm -f "$REPORT_KEY"
+  write_report_units
+  rm -rf "$REPORT_DIR"
+}
+
+# The node-runner command that holds the lock now (lock_node), e.g. "set"; nothing when none does. From the kernel's
+# list of locks rather than by taking the lock, which would wait for that command.
+lock_command() {
+  local ino pid i
+  local -a args=()
+  ino=$(stat -c %i "$LOCK_FILE" 2>/dev/null) || return 0
+  pid=$(awk -v ino="$ino" '$2 == "FLOCK" && $6 ~ (":" ino "$") { print $5; exit }' /proc/locks 2>/dev/null || true)
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  mapfile -d '' -t args 2>/dev/null <"/proc/$pid/cmdline" || return 0
+  for ((i = 0; i + 1 < ${#args[@]}; i++)); do
+    if [[ ${args[i]##*/} == node-runner ]]; then
+      printf '%s' "${args[i + 1]}"
+      return 0
+    fi
+  done
+  return 0
+}
+
+# The registrations whose runner runs a job now, one instance per line, from the Runner.Worker processes in the
+# container's cgroup
+working_instances() {
+  local cg f pid
+  local -a args=()
+  cg=$(unit_cgroup)
+  [[ -n $cg && -d /sys/fs/cgroup$cg ]] || return 0
+  while IFS= read -r f; do
+    while IFS= read -r pid; do
+      [[ $(cat "/proc/$pid/comm" 2>/dev/null) == Runner.Worker ]] || continue
+      mapfile -d '' -t args 2>/dev/null <"/proc/$pid/cmdline" || continue
+      worker_instance "${args[0]-}"
+      echo
+    done <"$f"
+  done < <(find "/sys/fs/cgroup$cg" -name cgroup.procs)
+  return 0
+}
+
+# The registrations' repositories by instance (REPO_OF), and the runner names to report (REPORT_NAMES), each name
+# once: GitHub's runner names do not tell case apart
+report_registrations() {
+  local inst lower
+  local -A seen=()
+  declare -gA REPO_OF=()
+  REPORT_NAMES=()
+  for inst in $(instances); do
+    conf_read "$RUNNERS_DIR/$inst.conf" || continue
+    REPO_OF[$inst]=$(repo_of "${CFG[URL]-}")
+    [[ -n ${CFG[NAME]-} ]] || continue
+    lower=${CFG[NAME],,}
+    if [[ -z ${seen[$lower]-} ]]; then
+      seen[$lower]=1
+      REPORT_NAMES+=("${CFG[NAME]}")
+    fi
+  done
+  return 0
+}
+
+# The repository of a job that has just started: the only registration's, or that of the one runner running a job now;
+# nothing when that cannot be told
+job_repo() {
+  local -a busy_regs=()
+  if ((${#REPO_OF[@]} == 1)); then
+    printf '%s' "${REPO_OF[@]}"
+    return 0
+  fi
+  mapfile -t busy_regs < <(working_instances | sed '/^$/d' | sort -u)
+  if ((${#busy_regs[@]} == 1)); then printf '%s' "${REPO_OF[${busy_regs[0]}]-}"; fi
+  return 0
+}
+
+# A journal's lines since the last run, the time in seconds first (journalctl -o short-unix); the first run reads the
+# last 10 minutes. $1 names the cursor kept in REPORT_DIR; the rest are journalctl's options.
+report_journal() {
+  local cursor=$REPORT_DIR/$1.cursor
+  shift
+  local -a args=(--quiet --no-pager --output=short-unix "--cursor-file=$cursor")
+  [[ -s $cursor ]] || args+=(--since=-10min)
+  journalctl "${args[@]}" "$@" 2>/dev/null || true
+}
+
+# The events since the last run, in time order: the runners' words and jobs from the container's journal
+# (RUNNER_EVENTS_AWK), the kernel's memory kills in the container's cgroup (OOM_KILLS_AWK), and the jobs --now cut off
+# (note_cutoff)
+report_events() {
+  local pending=$REPORT_DIR/events
+  {
+    report_journal unit --unit "$UNIT" | awk "$RUNNER_EVENTS_AWK"
+    report_journal kernel --dmesg | awk -v cg="/machine.slice/$UNIT" "$OOM_KILLS_AWK"
+    if [[ -f $pending ]]; then
+      mv -f "$pending" "$pending.read"
+      cat "$pending.read"
+      rm -f "$pending.read"
+    fi
+  } | sort -s -n -k1,1
+}
+
+# What the judging remembers between runs, in REPORT_DIR (root only): S as KEY=VALUE lines, and the lists HITS (jobs
+# memory ran out in), CUTS (jobs cut off) and RESTARTS (systemd's restart counts), one entry per line
+declare -A S=() F=()
+HITS=() CUTS=() RESTARTS=() FAULT_LINES=() REPORT_NAMES=()
+NOW=0 SINCE='' FAULTS_JSON='' REPORT_CODE='' REPORT_SKEW=''
+report_load() {
+  local k
+  S=() HITS=() CUTS=() RESTARTS=()
+  if conf_read "$REPORT_DIR/state"; then
+    for k in "${!CFG[@]}"; do S[$k]=${CFG[$k]}; done
+  fi
+  [[ ! -f $REPORT_DIR/hits ]] || mapfile -t HITS <"$REPORT_DIR/hits"
+  [[ ! -f $REPORT_DIR/cutoffs ]] || mapfile -t CUTS <"$REPORT_DIR/cutoffs"
+  [[ ! -f $REPORT_DIR/restarts ]] || mapfile -t RESTARTS <"$REPORT_DIR/restarts"
+  return 0
+}
+report_save() {
+  local k
+  CFG=()
+  for k in "${!S[@]}"; do CFG[$k]=${S[$k]}; done
+  conf_write "$REPORT_DIR/state" "${!S[@]}"
+  list_save hits "${HITS[@]}"
+  list_save cutoffs "${CUTS[@]}"
+  list_save restarts "${RESTARTS[@]}"
+  # the faults as reported, for status
+  list_save faults "${FAULT_LINES[@]}"
+  if [[ -f $REPORT_DIR/faults ]]; then LC_ALL=C sort -t "$US" -k1,1n -k2,2nr -o "$REPORT_DIR/faults" "$REPORT_DIR/faults"; fi
+}
+list_save() {
+  local file=$REPORT_DIR/$1
+  shift
+  if (($#)); then printf '%s\n' "$@" >"$file"; else rm -f "$file"; fi
+}
+
+# The facts the judging needs, as of NOW (into F): what the node does, its disk, systemd's restarts of the container,
+# how far this machine's clock was off the monitor's at its last answer, and the memory kills the container's cgroup
+# counted since the last run (a count that starts anew with each start of the container)
+report_facts() {
+  local active=0 enabled=0 waiting=0 holder inv count alloc skew=''
+  F=()
+  NOW=$(date +%s)
+  systemctl is-active --quiet "$UNIT" && active=1
+  systemctl is-enabled --quiet "$UNIT" 2>/dev/null && enabled=1
+  [[ ! -f $PLANNED ]] || waiting=1
+  holder=$(lock_command)
+  F[phase]=$(report_phase "$holder" "$waiting" "$active" "$enabled")
+  F[working]=0
+  if ((active)) && busy; then F[working]=1; fi
+  F[memory]=${NODE[MEMORY_GB]:-0} F[upkeep]=${NODE[UPKEEP]:-0} F[capped]=0
+  capped && F[capped]=1
+  # the container's disk, when it can be measured: its image mounted, or its directory on this machine's disk
+  if [[ -d $ROOTFS ]] && { ! capped || mountpoint -q "$ROOTFS"; }; then
+    F[percent]=$(df --output=pcent "$ROOTFS" 2>/dev/null | tail -n 1 | tr -dc 0-9 || true)
+  fi
+  # this machine's disk under the image, and how much more the image could take of it
+  if capped && [[ -f $IMAGE ]]; then
+    F[free_mb]=$(df -BM --output=avail "$STATE_DIR" 2>/dev/null | tail -n 1 | tr -dc 0-9 || true)
+    alloc=$(stat -c '%b * %B' "$IMAGE" 2>/dev/null || echo 0)
+    F[room_mb]=$(((NODE[DISK_GB] * 1024 * 1024 * 1024 - alloc) / 1024 / 1024))
+  fi
+  F[restarts]=$(systemctl show "$UNIT" --property=NRestarts --value 2>/dev/null || true)
+  if [[ -f $REPORT_DIR/last ]]; then read -r _ _ skew <"$REPORT_DIR/last" || true; fi
+  [[ ! $skew =~ ^-?[0-9]+$ ]] || F[skew]=$skew
+  F[oom]=0
+  inv=$(systemctl show "$UNIT" --property=InvocationID --value 2>/dev/null || true)
+  count=$(sed -n 's/^oom_kill //p' "/sys/fs/cgroup/machine.slice/$UNIT/memory.events" 2>/dev/null || true)
+  if [[ -n $inv && $count =~ ^[0-9]+$ ]]; then
+    if [[ ${S[OOM_INV]-} == "$inv" && ${S[OOM_COUNT]-} =~ ^[0-9]+$ ]] && ((count > S[OOM_COUNT])); then F[oom]=$((count - S[OOM_COUNT])); fi
+    S[OOM_INV]=$inv S[OOM_COUNT]=$count
+  fi
+  return 0
+}
+
+# A fault's spell, kept in S[SPELL_$1]: since when it has held (from $3, or now). $2 is 1 while it holds; SINCE is its
+# start then, and empty when it does not hold.
+spell() {
+  local key=SPELL_$1 began=${3:-$NOW}
+  SINCE=''
+  if [[ $2 != 1 ]]; then
+    unset "S[$key]"
+    return 0
+  fi
+  [[ $began =~ ^[0-9]+$ ]] && ((began <= NOW)) || began=$NOW
+  [[ -n ${S[$key]-} ]] || S[$key]=$began
+  SINCE=${S[$key]}
+}
+
+# A fault found: level kind cause since count, then value, fix, and the job's name and repository (each may be empty)
+add_fault() {
+  local rank=1
+  [[ $1 != down ]] || rank=0
+  FAULT_LINES+=("$rank$US$4$US$2$US$1$US$3$US$5$US${6-}$US${7-}$US${8-}$US${9-}")
+}
+
+# The job running now, as the events have it: its name and repository with US between them; only US between jobs
+current_job() {
+  if [[ ${S[JOB_RUNS]-0} == 1 ]]; then printf '%s' "${S[JOB_NAME]-}$US${S[JOB_REPO]-}"; else printf '%s' "$US"; fi
+}
+
+# A job memory ran out in, at the time $1: the job that ran then (none between jobs). Each job counts once.
+report_hit() {
+  local seq=${S[JOBS]:-0} job e t mem s name
+  job=$(current_job)
+  for e in "${HITS[@]}"; do
+    IFS=$US read -r t mem s name _ <<<"$e"
+    if [[ $s == "$seq" && $name == "${job%%"$US"*}" ]]; then return 0; fi
+  done
+  HITS+=("$1$US${F[memory]:-0}$US$seq$US$job")
+}
+
+# Judges the node's faults as of NOW (ADR-0007 item 6), into FAULT_LINES: from the events on standard input
+# (report_events), the facts F, and what S, HITS, CUTS and RESTARTS remember. It reads no file and runs no command,
+# but job_repo's with several registrations, so that the tests can feed it.
+report_judge() {
+  local k t what rest e kills=0 on n first latest mem seq name repo cause fix
+  local last_mem='' last_name='' last_repo='' last_cause=''
+  local -a kept=()
+  FAULT_LINES=()
+  # a gap without runs (reports were off, or the machine was down) starts every spell anew
+  if [[ ${S[CHECKED]-} =~ ^[0-9]+$ ]] && ((NOW - S[CHECKED] > REPORT_GAP_S)); then
+    for k in "${!S[@]}"; do
+      if [[ $k == SPELL_* ]]; then unset "S[$k]"; fi
+    done
+  fi
+  S[CHECKED]=$NOW
+  while read -r t what rest; do
+    [[ $t =~ ^[0-9]+$ ]] || continue
+    case $what in
+      word)
+        S[WORD]=$rest S[WORD_AT]=$t
+        # systemd started the container again: a job that ran before is gone
+        if [[ $rest == starting ]]; then S[JOB_RUNS]=0; fi
+        ;;
+      job)
+        rest=${rest//[[:cntrl:]]/ }
+        S[JOBS]=$((${S[JOBS]:-0} + 1)) S[JOB_AT]=$t S[JOB_NAME]=${rest:0:200} S[JOB_RUNS]=1
+        S[JOB_REPO]=$(job_repo)
+        ;;
+      done) S[JOB_RUNS]=0 ;;
+      kill)
+        report_hit "$t"
+        kills=$((kills + 1))
+        ;;
+      cut) CUTS+=("$t$US${rest:-now}$US$(current_job)") ;;
+    esac
+  done
+  # kills the cgroup counted and the kernel's log did not show count as one, now
+  if ((kills == 0 && ${F[oom]:-0} > 0)); then report_hit "$NOW"; fi
+  local word=${S[WORD]-} phase=${F[phase]-} gone=0
+  if [[ $word == deleted || $word == unconfigured ]]; then gone=1; fi
+
+  # disk: judged between jobs, as a running job's own files come and go; a run during a job keeps the last verdict
+  if [[ ${F[working]-0} == 0 && ${F[percent]-} =~ ^[0-9]+$ ]]; then
+    S[DISK_PERCENT]=${F[percent]} S[DISK_LEVEL]=''
+    if ((${F[percent]} >= DISK_DOWN_PERCENT)); then
+      S[DISK_LEVEL]=down
+    elif ((${F[percent]} >= DISK_ATTENTION_PERCENT)); then
+      S[DISK_LEVEL]=attention
+    fi
+  fi
+  on=0 fix=''
+  [[ -z ${S[DISK_LEVEL]-} ]] || on=1
+  # a larger cap is the fix; a disk without a cap is this machine's own
+  [[ ${F[capped]-0} != 1 ]] || fix=resources
+  spell DISK_FULL "$on"
+  ((on == 0)) || add_fault "${S[DISK_LEVEL]}" disk full "$SINCE" 1 "${S[DISK_PERCENT]-}" "$fix"
+  # the machine's disk is low, and the sparse image could still grow past what it has free (ADR-0006)
+  local free=${F[free_mb]-} room=${F[room_mb]-} tenths
+  on=0
+  if [[ $free =~ ^[0-9]+$ && $room =~ ^-?[0-9]+$ ]] && ((free < DRIVE_LOW_GB * 1024 && room > free)); then on=1; fi
+  spell DISK_DRIVE "$on"
+  if ((on)); then
+    tenths=$(((free * 10 + 512) / 1024))
+    add_fault attention disk drive "$SINCE" 1 "$((tenths / 10)).$((tenths % 10))" ''
+  fi
+
+  # registration: GitHub deleted it, or a runner is not configured; the container then restarts, which this explains,
+  # so the service has no fault of its own meanwhile
+  spell REGISTRATION "$gone" "${S[WORD_AT]-}"
+  ((gone == 0)) || add_fault down registration "$word" "$SINCE" 1 '' setup
+
+  # service: stopped for two minutes while it should run (offline: enabled, and no command of node-runner's stopped
+  # it), or restarted by systemd three times in ten minutes
+  on=0
+  if [[ $phase == offline ]] && ((gone == 0)); then on=1; fi
+  spell SERVICE_STOPPED "$on"
+  if ((on)) && ((NOW - SINCE >= SERVICE_DOWN_S)); then add_fault down service stopped "$SINCE" 1 '' restart; fi
+  local crashes=0 i
+  local -a restart_at=() restart_n=()
+  n=${F[restarts]-}
+  if [[ $n =~ ^[0-9]+$ ]]; then
+    for e in "${RESTARTS[@]}"; do
+      read -r t i <<<"$e"
+      if [[ $t =~ ^[0-9]+$ && $i =~ ^[0-9]+$ ]]; then restart_at+=("$t") restart_n+=("$i"); fi
+    done
+    # systemd counts from the container's last start by hand
+    if ((${#restart_n[@]})) && ((n < restart_n[-1])); then restart_at=() restart_n=(); fi
+    if ((${#restart_n[@]} == 0)); then
+      restart_at+=("$NOW") restart_n+=("$n")
+    elif ((n != restart_n[-1])); then
+      restart_at+=("$NOW") restart_n+=("$n")
+    fi
+    # the newest count from before the window stays, as where the window starts
+    while ((${#restart_at[@]} > 1)) && ((NOW - restart_at[1] > CRASH_WINDOW_S)); do restart_at=("${restart_at[@]:1}") restart_n=("${restart_n[@]:1}"); done
+    crashes=$((restart_n[-1] - restart_n[0]))
+    RESTARTS=()
+    for i in "${!restart_at[@]}"; do RESTARTS+=("${restart_at[i]} ${restart_n[i]}"); done
+  fi
+  on=0
+  if ((crashes >= CRASH_RESTARTS && gone == 0)); then on=1; fi
+  spell SERVICE_CRASHING "$on"
+  ((on == 0)) || add_fault down service crashing "$SINCE" "$crashes" '' restart
+
+  # network: the container runs, and for a minute or more the runner has said it cannot reach GitHub
+  on=0
+  if [[ $word == network && $phase == online ]] && ((NOW - ${S[WORD_AT]:-$NOW} >= NETWORK_DOWN_S)); then on=1; fi
+  spell NETWORK "$on" "${S[WORD_AT]-}"
+  ((on == 0)) || add_fault down network connect "$SINCE" 1 '' check
+
+  # clock: GitHub refused the runner for its clock; or this machine's clock (the container's too) is a minute or more
+  # off the monitor's
+  local skew=${F[skew]-}
+  on=0
+  if [[ $word == clock && ($phase == online || $phase == offline) ]]; then on=1; fi
+  spell CLOCK_RUNNER "$on" "${S[WORD_AT]-}"
+  local refused=$on
+  ((on == 0)) || add_fault down clock runner "$SINCE" 1 "$skew" time
+  on=0
+  if ((refused == 0)) && [[ $skew =~ ^-?[0-9]+$ ]] && ((skew >= CLOCK_OFF_S || skew <= -CLOCK_OFF_S)); then on=1; fi
+  spell CLOCK "$on"
+  ((on == 0)) || add_fault attention clock computer "$SINCE" 1 "$skew" time
+
+  # outdated: the container's setup is older than this node-runner's (an upgrade is due, or failed)
+  on=0
+  if [[ ${F[upkeep]-} =~ ^[0-9]+$ ]] && ((${F[upkeep]} < UPKEEP)); then on=1; fi
+  spell OUTDATED "$on"
+  ((on == 0)) || add_fault attention outdated upkeep "$SINCE" 1 "$UPKEEP" restart
+
+  # memory: the jobs it ran out in, while one is among the newest five, for a day, and until the memory is raised
+  # above what that job had
+  kept=() n=0 first='' latest=-1
+  for e in "${HITS[@]}"; do
+    IFS=$US read -r t mem seq name repo <<<"$e"
+    [[ $t =~ ^[0-9]+$ && $mem =~ ^[0-9]+$ && $seq =~ ^[0-9]+$ ]] || continue
+    ((NOW - t < FAULT_DAY_S && mem >= ${F[memory]:-0} && ${S[JOBS]:-0} - seq < MEMORY_JOBS)) || continue
+    kept+=("$e")
+    n=$((n + 1))
+    if [[ -z $first ]] || ((t < first)); then first=$t; fi
+    if ((t >= latest)); then latest=$t last_mem=$mem last_name=$name last_repo=$repo; fi
+  done
+  HITS=("${kept[@]}")
+  ((n == 0)) || add_fault attention memory oom "$first" "$n" "$last_mem" resources "$last_name" "$last_repo"
+
+  # cut-off jobs, for a day
+  kept=() n=0 first='' latest=-1
+  for e in "${CUTS[@]}"; do
+    IFS=$US read -r t cause name repo <<<"$e"
+    [[ $t =~ ^[0-9]+$ ]] || continue
+    ((NOW - t < FAULT_DAY_S)) || continue
+    kept+=("$e")
+    n=$((n + 1))
+    if [[ -z $first ]] || ((t < first)); then first=$t; fi
+    if ((t >= latest)); then latest=$t last_cause=$cause last_name=$name last_repo=$repo; fi
+  done
+  CUTS=("${kept[@]}")
+  ((n == 0)) || add_fault attention cutoff "$last_cause" "$first" "$n" '' '' "$last_name" "$last_repo"
+  return 0
+}
+
+# A time on this machine's clock (seconds) as the monitor's clock had it: team time, ISO 8601 UTC
+team_iso() { date -u -d "@$(($1 - ${F[skew]:-0}))" '+%Y-%m-%dT%H:%M:%S.000Z'; }
+
+# FAULT_LINES as the report's faults, down first, then the newest: FAULTS_JSON, fault_json objects joined by commas
+faults_json() {
+  local since kind level cause count value fix name repo job
+  FAULTS_JSON=''
+  ((${#FAULT_LINES[@]})) || return 0
+  while IFS=$US read -r _ since kind level cause count value fix name repo; do
+    job=''
+    [[ -z $name ]] || job=$(job_json "$repo" "$name")
+    FAULTS_JSON+=,$(fault_json "$kind" "$level" "$cause" "$(team_iso "$since")" "$count" "$value" "$fix" "$job")
+  done < <(printf '%s\n' "${FAULT_LINES[@]}" | LC_ALL=C sort -t "$US" -k1,1n -k2,2nr)
+  FAULTS_JSON=${FAULTS_JSON#,}
+}
+
+# Sends the report $1 to the monitor ($2: its address, $3: the service token's Client ID or nothing, $4: the key; the
+# key reaches curl only on its standard input). Sets REPORT_CODE, the HTTP status (000 for no answer), and, when the
+# answer carries the monitor's clock (Team-Time, ms) and came within 10 s, REPORT_SKEW: how far this machine's clock
+# is ahead of it, in seconds. Notes both in REPORT_DIR/last. Succeeds on a 2xx.
+send_report() {
+  local body=$1 url=$2 id=$3 key=$4 dump t0 t1 team
+  local -a args=(--silent --output /dev/null --write-out '%{http_code}' --max-time 10 --connect-timeout 5
+    --proto "=https" --tlsv1.2 --header @- --header 'Content-Type: application/json' --data-binary "$body")
+  [[ -z ${NODE[PROXY]-} ]] || args+=(--proxy "${NODE[PROXY]}")
+  dump=$(mktemp "$REPORT_DIR/answer.XXXXXX")
+  REPORT_SKEW=''
+  t0=$(date +%s%3N)
+  REPORT_CODE=$(report_headers "$id" "$key" | curl "${args[@]}" --dump-header "$dump" "$url" 2>/dev/null) || true
+  t1=$(date +%s%3N)
+  team=$(tr -d '\r' <"$dump" | awk 'tolower($1) == "team-time:" && $2 ~ /^[0-9]+$/ { v = $2 } END { print v }')
+  rm -f "$dump"
+  [[ $REPORT_CODE =~ ^[0-9]{3}$ ]] || REPORT_CODE=000
+  if [[ -n $team ]] && ((t1 - t0 < 10000)); then REPORT_SKEW=$((((t0 + t1) / 2 - team) / 1000)); fi
+  printf '%s %s %s\n' "$((t1 / 1000))" "$REPORT_CODE" "${REPORT_SKEW:--}" >"$REPORT_DIR/last.new"
+  mv -f "$REPORT_DIR/last.new" "$REPORT_DIR/last"
+  [[ $REPORT_CODE == 2?? ]]
+}
+
+# _report, run by the report timer: judges the faults, then sends one report per runner name. The journal hears of
+# the monitor's answer when it changes, not at every run.
+cmd_report() {
+  [[ $EUID -eq 0 ]] || die "run this as root"
+  [[ -f $CONF && -f $REPORT_KEY ]] || return 0
+  load_node
+  [[ -n ${NODE[REPORT_URL]-} ]] || return 0
+  local key name was='' working=false answered=''
+  key=$(<"$REPORT_KEY")
+  valid_report_key "$key" || die "$REPORT_KEY holds no report key; set one again: sudo node-runner set --report ${NODE[REPORT_URL]}"
+  install -d -m 700 "$REPORT_DIR"
+  if [[ -f $REPORT_DIR/last ]]; then read -r _ was _ <"$REPORT_DIR/last" || true; fi
+  report_registrations
+  report_load
+  report_facts
+  report_judge < <(report_events)
+  report_save
+  faults_json
+  [[ ${F[working]} == 0 ]] || working=true
+  for name in "${REPORT_NAMES[@]}"; do
+    send_report "$(report_json "$name" "${F[phase]}" "$working" "$VERSION" "${NODE[CPUS]-}" "${NODE[MEMORY_GB]-}" \
+      "${NODE[DISK_GB]-}" "$FAULTS_JSON")" "${NODE[REPORT_URL]}" "${NODE[REPORT_ID]-}" "$key" || true
+    answered=$REPORT_CODE
+  done
+  if [[ -n $answered && $answered != "$was" ]]; then
+    case $answered in
+      2??) say "node-runner: the monitor accepts this node's reports (HTTP $answered)" ;;
+      000) warn "no answer from the monitor; the next report goes in $REPORT_EVERY s" ;;
+      *) warn "the monitor refused this node's report (HTTP $answered); if its key was revoked or has expired, set a new one: sudo node-runner set --report ${NODE[REPORT_URL]}" ;;
+    esac
+  fi
+  return 0
+}
+
+# The report key: from standard input with --report-key-stdin, else typed (not echoed). Like read_token, it fills the
+# caller's variable named $1. $2: the service token's Client ID, when the key is that token's Client Secret.
+read_report_key() {
+  local __var=$1 __what='Report key' __value=''
+  [[ -z ${2-} ]] || __what="Report key (the service token's Client Secret)"
+  if [[ ${OPT[report_key_stdin]-} == 1 ]]; then
+    IFS= read -r __value || true
+  else
+    open_tty
+    [[ $TTY == 1 ]] || die "no terminal to ask for the report key; pass it on standard input with --report-key-stdin"
+    printf '%s%s%s (input hidden): ' "$BOLD" "$__what" "$RESET" >&3
+    IFS= read -rs __value <&3 || true
+    printf '\n' >&3
+  fi
+  # (the spaces and line ends around a pasted key)
+  __value=${__value#"${__value%%[![:space:]]*}"}
+  __value=${__value%"${__value##*[![:space:]]}"}
+  valid_report_key "$__value" || die "that does not look like a report key (16 to 1024 printable characters, no spaces)"
+  printf -v "$__var" '%s' "$__value"
+}
+
+# set --report URL [--report-id ID] [--report-key-stdin], or set --report off. Reports turn on only once the monitor
+# has accepted a first one; until then nothing changes.
+set_report() {
+  local url=${OPT[report]} id=${OPT[report_id]-} key k name working=false fresh=0 tmp
+  for k in cpus cores cpu_list memory disk proxy allow auto_update after_job cancel now; do
+    [[ -z ${OPT[$k]-} ]] || die "--report changes nothing else; run set again for --${k//_/-}"
+  done
+  if [[ $url == off ]]; then
+    [[ -z $id && -z ${OPT[report_key_stdin]-} ]] || die "set --report off takes no --report-id or --report-key-stdin"
+    report_off
+    NODE[REPORT_URL]='' NODE[REPORT_ID]=''
+    save_node
+    say "Reports: off. The key is deleted, and this machine sends nothing to the monitor."
+    return 0
+  fi
+  valid_report_url "$url" || die "the monitor's address must be https://HOST[:PORT]/PATH, e.g. https://monitor.example.com/api/nodes/report"
+  [[ -z $id ]] || valid_report_id "$id" || die "--report-id takes the Client ID of a Cloudflare Access service token (letters, digits, '.', '_' and '-')"
+  report_registrations
+  ((${#REPORT_NAMES[@]})) || die "no runner is registered here, so there is nothing to report (sudo node-runner register --url URL)"
+  read_report_key key "$id"
+  [[ -d $REPORT_DIR ]] || fresh=1
+  install -d -m 700 "$REPORT_DIR"
+  report_load
+  report_facts
+  [[ ${F[working]} == 0 ]] || working=true
+  for name in "${REPORT_NAMES[@]}"; do
+    if ! send_report "$(report_json "$name" "${F[phase]}" "$working" "$VERSION" "${NODE[CPUS]-}" "${NODE[MEMORY_GB]-}" "${NODE[DISK_GB]-}" '')" "$url" "$id" "$key"; then
+      ((fresh == 0)) || rm -rf "$REPORT_DIR"
+      die "the monitor did not accept the report: $(answer_text "$REPORT_CODE"). Nothing was changed; check the address and the key"
+    fi
+  done
+  # the key, readable by root only (mktemp makes the file 0600), then renamed into place
+  tmp=$(mktemp "$REPORT_KEY.XXXXXX")
+  printf '%s\n' "$key" >"$tmp"
+  mv -f "$tmp" "$REPORT_KEY"
+  NODE[REPORT_URL]=$url NODE[REPORT_ID]=$id
+  save_node
+  write_report_units
+  say "Reports: on. This node reports to $url every $REPORT_EVERY s: its state, limits and faults, never logs or files (see the README)."
+}
+
+# For status: where reports go, the monitor's last answer, and the faults of the last report
+report_status() {
+  reporting && [[ -n ${NODE[REPORT_URL]-} ]] || return 0
+  local at='' code='' last='none yet' since kind level cause count value name colour
+  if [[ -f $REPORT_DIR/last ]]; then read -r at code _ <"$REPORT_DIR/last" || true; fi
+  [[ ! $at =~ ^[0-9]+$ ]] || last="$(date -d "@$at" '+%H:%M:%S %Z'), $(answer_text "$code")"
+  say "  reports  to ${NODE[REPORT_URL]}${NODE[REPORT_ID]:+ (through Cloudflare Access)} every $REPORT_EVERY s; last: $last"
+  [[ -f $REPORT_DIR/faults ]] || return 0
+  while IFS=$US read -r _ since kind level cause count value _ name _; do
+    colour=$YELLOW
+    [[ $level != down ]] || colour=$RED
+    say "  fault    $colour$level$RESET: $(fault_text "$kind" "$cause" "$value" "$count")${name:+ (job: $name)}, since $(date -d "@$since" '+%Y-%m-%d %H:%M %Z')"
+  done <"$REPORT_DIR/faults"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # Commands
 
 usage() {
@@ -1535,7 +2289,7 @@ Usage: sudo node-runner COMMAND [OPTIONS]
   set         change what jobs may use: --cpus, --cores, --cpu-list, --memory, --disk, --proxy, --allow;
               --auto-update. What would cut a running job short (less memory or disk, a first disk cap, a new proxy
               or allow list) waits for it; so does anything with --after-job. The runner takes no new job meanwhile.
-              set --cancel calls such a change off
+              set --cancel calls such a change off. set --report: reports to a monitor (below)
   status      what the node is doing, its limits and its runners
   check       test the isolation from inside the container (no root, no host files, internet only)
   logs        the runners' output (journalctl options pass through)
@@ -1571,6 +2325,13 @@ Options for install and set:
   --extra-packages "a b"  more Ubuntu packages for the container
   --auto-update on|off  install newer releases of node-runner by itself, once a day (default off; see the README)
 
+Options for set, for reports to a monitor (off by default; see the README):
+  --report URL|off     every $REPORT_EVERY s, send the monitor at URL this node's state, limits and faults (no logs, no
+                       files); asks for the monitor's key first. off: stop, and delete the key
+  --report-id ID       the Client ID of the Cloudflare Access service token the monitor gave (the key is its Client
+                       Secret); without it the key goes as a bearer token
+  --report-key-stdin   read the report key from standard input instead of asking for it
+
 General: --yes (no questions; defaults), --now (do not wait for a running job to finish)
 Documentation: https://github.com/un-canon/node-runner
 EOF
@@ -1585,11 +2346,11 @@ parse_options() {
   while (($#)); do
     case $1 in
       -y) OPT[yes]=1 ;;
-      --yes | --now | --token-stdin | --auto | --after-job | --cancel)
+      --yes | --now | --token-stdin | --auto | --after-job | --cancel | --report-key-stdin)
         key=${1#--}
         OPT[${key//-/_}]=1
         ;;
-      --url | --labels | --name | --group | --runner-tarball | --cpus | --cores | --cpu-list | --memory | --disk | --proxy | --allow | --mirror | --packages | --extra-packages | --auto-update)
+      --url | --labels | --name | --group | --runner-tarball | --cpus | --cores | --cpu-list | --memory | --disk | --proxy | --allow | --mirror | --packages | --extra-packages | --auto-update | --report | --report-id)
         key=${1#--}
         (($# >= 2)) || die "$1 needs a value"
         OPT[${key//-/_}]=$2
@@ -1601,6 +2362,7 @@ parse_options() {
         continue
         ;;
       --token) die "the token is never taken from the command line (it would stay in your shell history); you will be asked for it, or use --token-stdin" ;;
+      --report-key) die "the report key is never taken from the command line (it would stay in your shell history); you will be asked for it, or use --report-key-stdin" ;;
       -h | --help) OPT[help]=1 ;;
       -*) die "unknown option: $1 (see node-runner --help)" ;;
       *) POSITIONAL+=("$1") ;;
@@ -1875,6 +2637,7 @@ cmd_register() {
   fi
   token=''
   start_node
+  report_soon
 }
 
 cmd_unregister() {
@@ -1900,13 +2663,21 @@ runuser -u $RUNNER_USER -- ./config.sh remove" | container_root || warn "GitHub 
   say "Removed $inst."
   [[ -n ${OPT[token_stdin]-} ]] || say "The runner stays listed on GitHub as offline until a repository admin deletes it: $url/settings/actions/runners"
   if [[ -n $(instances) ]]; then start_node; else systemctl disable --now --quiet "$UNIT" 2>/dev/null || true; fi
+  report_soon
 }
 
 cmd_set() {
   preflight
   load_node
+  # reports change nothing about the container, so they need no waiting for a job
+  if [[ -n ${OPT[report]+x} ]]; then
+    set_report
+    return
+  fi
+  [[ -z ${OPT[report_id]-}${OPT[report_key_stdin]-} ]] || die "--report-id and --report-key-stdin go with --report URL"
   if [[ ${OPT[cancel]-} == 1 ]]; then
     cancel_planned
+    report_soon
     return
   fi
   refuse_if_planned
@@ -1947,6 +2718,7 @@ cmd_set() {
     say "A job is running; ${reason}this waits for it to finish: $(planned_text "$CONF" "$PLANNED"). The runner takes no new job meanwhile, and starts again with the change once the job is done${reason:+ (pass --now to make it at once)}."
     say "See it in: sudo node-runner status. Call it off: sudo node-runner set --cancel"
     auto_update_said
+    report_soon
     return
   fi
   if systemctl is-active --quiet "$UNIT"; then
@@ -1975,6 +2747,7 @@ cmd_set() {
   fi
   say "Jobs may use $(limits_text), on $(disk_text "${NODE[DISK_GB]-}")${NODE[PROXY]:+; proxy ${NODE[PROXY]}}${NODE[ALLOW]:+; allowed ${NODE[ALLOW]}}."
   auto_update_said
+  report_soon
 }
 auto_update_said() {
   if [[ ${OPT[auto_update]-} == on ]]; then
@@ -2024,6 +2797,7 @@ cmd_upgrade() {
   elif [[ -n $(instances) ]]; then
     say "The node stays paused. Resume it with: sudo node-runner resume"
   fi
+  report_soon
 }
 
 # Installs the latest release of node-runner when it is newer than this machine's, then upgrades the container with it.
@@ -2091,6 +2865,7 @@ cmd_pause() {
   drain_node
   systemctl disable --now --quiet "$UNIT"
   say "Paused: the runner takes no jobs, also after a reboot. Resume with: sudo node-runner resume"
+  report_soon
 }
 
 cmd_resume() {
@@ -2098,6 +2873,7 @@ cmd_resume() {
   load_node
   refuse_if_planned
   start_node
+  report_soon
 }
 
 cmd_logs() {
@@ -2148,6 +2924,7 @@ cmd_status() {
   else
     say "  updates  by hand: sudo node-runner update (or set --auto-update on)"
   fi
+  report_status
   for inst in $(instances); do
     conf_read "$RUNNERS_DIR/$inst.conf"
     local hist=$ROOTFS$RUNNERS_HOME/$inst/_history/jobs.jsonl jobs=0 cpu=''
@@ -2259,11 +3036,14 @@ cmd_uninstall() {
   detach_network
   declare -gA NODE=([AUTO_UPDATE]=off)
   write_update_units
+  # reports stop, and the key goes with them
+  report_off
   systemctl stop "$MOUNT_UNIT" 2>/dev/null || true
   rm -f "$UNIT_FILE" "$MOUNT_UNIT_FILE"
   rm -rf "/etc/systemd/system/$UNIT.d" "/etc/systemd/system.control/$UNIT.d" "/run/systemd/system.control/$UNIT.d" \
     "/etc/systemd/system/$UPDATE_UNIT.service.d" "/etc/systemd/system/$UPDATE_UNIT.timer.d" \
-    "/etc/systemd/system/$PLANNED_UNIT.service.d" "/etc/systemd/system/$MOUNT_UNIT.d"
+    "/etc/systemd/system/$PLANNED_UNIT.service.d" "/etc/systemd/system/$MOUNT_UNIT.d" \
+    "/etc/systemd/system/$REPORT_UNIT.service.d" "/etc/systemd/system/$REPORT_UNIT.timer.d"
   systemctl daemon-reload
   systemctl reset-failed "$UNIT" 2>/dev/null || true
   rm -rf --one-file-system "$STATE_DIR"
@@ -2343,6 +3123,7 @@ main() {
     _attach) cmd_attach ;;
     _detach) detach_network ;;
     _apply-planned) cmd_apply_planned ;;
+    _report) cmd_report ;;
     version | --version) say "node-runner $VERSION" ;;
     help | -h | --help) usage ;;
     *) die "unknown command: $cmd (see node-runner --help)" ;;

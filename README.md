@@ -65,6 +65,7 @@ sudo node-runner resume
 sudo node-runner logs -f             # the runners' output
 sudo node-runner shell               # a shell inside the container, as jobs run
 sudo node-runner update              # install the latest release of node-runner, if it is newer
+sudo node-runner set --report URL    # report this node's faults to a monitor (off by default, see below)
 sudo node-runner uninstall           # remove the runner, the container and the service
 ```
 
@@ -125,6 +126,49 @@ sudo node-runner set --auto-update off
 sudo node-runner.previous upgrade
 ```
 
+## Reports to a monitor (off by default)
+
+A node can report its state and its faults to a monitor site, so that the people who use it see why a runner takes
+no jobs. Nothing is sent unless the owner turns it on:
+
+```sh
+sudo node-runner set --report https://monitor.example.com/api/nodes/report --report-id CLIENT_ID
+sudo node-runner set --report off    # stop, and delete the key
+```
+
+The monitor's admin gives you the address and a key for this machine. Behind Cloudflare Access the key is a service
+token's Client Secret and `--report-id` its Client ID; without `--report-id` the key goes as a bearer token.
+`set --report` asks for the key without showing it (`--report-key-stdin` reads it from standard input instead), sends
+a first report, and turns reports on only if the monitor accepts it; otherwise nothing changes. The key is kept in
+`/etc/node-runner/report.key`, readable by root only. It never goes on a command line, into a log or into the
+container, so jobs cannot read it. `status` shows where reports go, the monitor's last answer and the faults found.
+
+Every 30 s, and right after a change, the machine sends one report per runner name. A report holds only:
+
+| Field | What it holds |
+| --- | --- |
+| `name` | the runner's name on GitHub |
+| `phase` | `setting_up`, `online`, `paused`, `offline`, `draining`, `upgrading`, `updating` or `removing` |
+| `working` | whether a job runs |
+| `agent`, `client` | `node-runner` and its version |
+| `cpus`, `memoryGb`, `diskGb` | the limits (`diskGb` is null without a cap) |
+| `faults` | each fault below: its kind, level and cause, since when, how often, a value (the memory, the percentage, the clock's offset), the fix to suggest, and the job it hit (the job's name and the repository) |
+
+No log lines, files, addresses or host name. The faults:
+
+| Fault | Level | When |
+| --- | --- | --- |
+| memory | attention | a job ran out of memory; for a day, while it is among the newest five jobs, until the memory is raised above what it had |
+| disk | attention, down | the container's disk is 85% full between jobs (95%: down); or this machine's disk has less than 10 GB free while the container's could still grow |
+| network | down | the runner has not reached GitHub for a minute |
+| service | down | the container has been stopped for two minutes, not by node-runner; or it restarted three times in ten minutes |
+| registration | down | GitHub deleted the registration, or a runner is not configured |
+| clock | attention, down | this machine's clock is a minute or more off the monitor's; down when GitHub refused the runner for its clock |
+| outdated | attention | the container's setup is older than node-runner (`sudo node-runner upgrade`) |
+| cut-off job | attention | node-runner stopped a running job in the last day (`--now`, or a job taken as a drain began) |
+
+Details: [ADR-0007](docs/adr/0007-reports-to-a-monitor.md).
+
 ## For the repository's admin
 
 - One machine can serve several repositories: `sudo node-runner register --url https://github.com/OWNER/OTHER`
@@ -151,11 +195,12 @@ firewall or bridges changes and no port is opened. The CPU and memory limits are
 `MemoryMax`; the disk is an ext4 filesystem in a sparse file, mounted where the container's files are. Details and the reasons: [ADR-0002](docs/adr/0002-container-per-node.md).
 
 Files on the machine: `/usr/local/sbin/node-runner` (and `node-runner.previous` after an update),
-`/etc/node-runner/` (settings, nothing secret), `/var/lib/node-runner/` (the container's disk `rootfs.img`, mounted on
-`rootfs`, with its caches and job history), `/etc/systemd/system/node-runner.service` and the disk's mount unit
+`/etc/node-runner/` (settings; nothing secret but the report key `report.key`, while reports are on),
+`/var/lib/node-runner/` (the container's disk `rootfs.img`, mounted on `rootfs`, with its caches and job history, and
+what the reports remember in `report/`), `/etc/systemd/system/node-runner.service` and the disk's mount unit
 `var-lib-node\x2drunner-rootfs.mount`, with automatic updates `node-runner-update.timer` and
-`node-runner-update.service` beside it, and while a change waits for a running job `node-runner-planned.service` and
-`/etc/node-runner/planned.conf`. How stopping and waiting changes work: [ADR-0005](docs/adr/0005-stop-without-cutting-a-job-short.md).
+`node-runner-update.service` beside it, with reports `node-runner-report.timer` and `node-runner-report.service`,
+and while a change waits for a running job `node-runner-planned.service` and `/etc/node-runner/planned.conf`. How stopping and waiting changes work: [ADR-0005](docs/adr/0005-stop-without-cutting-a-job-short.md).
 
 ## Development
 
@@ -167,7 +212,8 @@ mise run test:e2e  # a real install on THIS machine (root, Ubuntu 24.04): use a 
 
 CI runs all three; the end-to-end test installs node-runner on GitHub's Ubuntu 24.04 runners with a stand-in for the
 GitHub runner and checks an install that stops part way, isolation, limits, restarts, pause, a proxy, a second
-registration, upgrade, updates from stand-in releases and uninstall.
+registration, upgrade, the disk, reports to a stand-in monitor with the faults they carry, updates from stand-in
+releases and uninstall.
 
 Releases: bump `VERSION` in the script, merge, then publish a release named `vX.Y.Z` on GitHub's release page (or
 push the tag); the `release` workflow attaches `node-runner` and `node-runner.sha256`, which `update` downloads.
