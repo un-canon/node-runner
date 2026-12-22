@@ -31,4 +31,12 @@ jobs:
         packages: [base, ci]
     steps:
       - uses: actions/checkout@v4
+      # the disk checks need 24 GB free; GitHub's image has about that, so make room when it has less than 30
+      - name: free disk space
+        run: |
+          df -h /
+          if (($(df -BG --output=avail / | tail -n 1 | tr -dc 0-9) < 30)); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+            df -h /
+          fi
       - run: sudo bash tests/e2e.sh ${{ matrix.packages }}

@@ -78,6 +78,17 @@ an interrupt.
 **`wait -n -p VAR` interrupted by a trapped signal returns with VAR unset: test it before use under `set -u`.**
 - 2026-12-22: "ended: unbound variable" in the first local run of the drain's start script. Seen 1×.
 
+**Under `pipefail`, never end a check with `| grep -q`: grep exits at the first match, the writer gets SIGPIPE, and
+the pipeline fails (141) although the text was there.** Match the captured output instead
+(`[[ $(cmd) == *text* ]]`), or let grep read the whole input.
+- 2026-12-22: the end-to-end test's `running_job` (`node-runner status | grep -q`) timed out on "a job is running"
+  on CI (commit 6c2562a), though status said so. Seen 1×.
+
+**On ext4, a `fallocate` that fails with "No space left on device" keeps what it allocated: the disk stays full until
+the file is deleted.** A check that fills a disk with `fallocate` deletes the file whatever the result.
+- 2026-12-22: found while writing the disk-cap checks (a 4 GB test filesystem showed 0 bytes free after a failed
+  9 GB fallocate). Seen 1×.
+
 **`nsenter` does not move a process into the target's cgroup.** A probe entered with nsenter alone saw the
 machine's CPUs, not the container's; write its PID to the container's `cgroup.procs` first.
 - 2026-12-22. Seen 1×.
