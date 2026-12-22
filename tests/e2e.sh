@@ -190,7 +190,8 @@ cpu_ms=$(sed -n '1s/.*"cpuMs":\([0-9]*\).*/\1/p' "$history")
 expect "its CPU time was measured (${cpu_ms:-none} ms)" test "${cpu_ms:-0}" -ge 500
 expect "the installer it built was recorded" grep -q '"name":"example-setup.exe","bytes":1000000' "$history"
 expect "the checkout was emptied" eq "$(find "$runners/example-one/_work/example/example" -mindepth 1 | wc -l)" 0
-expect "status shows the runner idle" bash -c "'$nr' status | grep -q 'online, idle'"
+# the hooks run before the job reports its result to GitHub; the runner is busy until then
+wait_for 10 "status shows the runner idle once the job has reported" bash -c "'$nr' status | grep -q 'online, idle'"
 expect "status shows the job" bash -c "'$nr' status | grep -q '1 jobs done here'"
 
 step "limits change while the container runs"
