@@ -810,12 +810,15 @@ instances() {
     printf '%s\n' "${f%.conf}"
   done
 }
-# The uids of the runners' directories in the container (each runner's user, ADR-0008); the tree on disk is owned by
-# the container's own ids
+# The uids of the runners' directories in the container (each runner's user, ADR-0008), but for runner KEY's ($1, if
+# given: a directory an earlier registration that stopped left); the tree on disk is owned by the container's own ids
 runner_uids() {
   local d
   mount_rootfs
-  for d in "$ROOTFS$RUNNERS_HOME"/*/; do stat -c %u "$d"; done
+  for d in "$ROOTFS$RUNNERS_HOME"/*/; do
+    [[ -d $d && ${d%/} != "$ROOTFS$RUNNERS_HOME/${1-}" ]] || continue
+    stat -c %u "$d"
+  done
 }
 # Runner KEY's user and uid in the container: "NAME UID"
 runner_user_of() {
@@ -2041,12 +2044,15 @@ if [ ! -x ./config.sh ]; then
   echo '--> GitHub Actions runner $RUNNER_VERSION'
   if [ -f /run/node-runner-runner.tgz ]; then cp /run/node-runner-runner.tgz runner.tgz; else curl -fsSL --retry 3 -o runner.tgz '$tarball_url'; fi
   echo '${RUNNER_SHA256[$ARCH]}  runner.tgz' | sha256sum -c --quiet - || { echo 'the runner download does not match its checksum'; exit 1; }
-  tar xzf runner.tgz
+  # (its files belong to "runner" in the archive: unpacked as root's, and given to the runner's user below)
+  tar --no-same-owner -xzf runner.tgz
   rm runner.tgz
   ./bin/installdependencies.sh >/dev/null
 fi
 $(users_script)
 echo '--> user $user (uid $uid), its own'
+# (a directory an earlier attempt left belongs to no runner yet)
+chown -R 0:0 $dir
 fresh_user $n
 chown -R $uid:$uid $dir
 chmod 700 $dir
@@ -2925,7 +2931,7 @@ choose_registration() {
 # Registers with REG_* using the token; the container must be stopped
 do_register() {
   local token=$1 regscript n uids=()
-  mapfile -t uids < <(runner_uids)
+  mapfile -t uids < <(runner_uids "$REG_INST")
   n=$(free_runner_number "${uids[@]}") || die "this node has 99 runners already"
   regscript=$(register_script "$REG_INST" "$REG_URL" "$REG_NAME" "$REG_LABELS" "$REG_GROUP" "$token" "$n")
   if [[ -n ${NODE_RUNNER_TEST_RUNNER_SHA256-} ]]; then

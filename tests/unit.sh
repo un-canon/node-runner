@@ -217,6 +217,11 @@ eq "$(grep -c -- "--labels 'node-runner,heavy'" <<<"$script")" 1
 eq "$(grep -c -- "--labels 'node-runner'$" <<<"$(register_script example-repo https://github.com/example/repo box-node '' '' AABBCCDDEEFFGGHHIIJJKKLLMM123 1)")" 1
 
 it "a registration gets its user anew, owns its directory alone, and configures the runner as that user"
+# the runner's archive names its files' owner "runner": unpacked as root's, and a directory an earlier attempt left is
+# root's again, so that neither counts as a runner's user's before the new user is made
+eq "$(grep -c '^  tar --no-same-owner -xzf runner.tgz$' <<<"$script")" 1
+eq "$(grep -n -e '^chown -R 0:0 /opt/actions-runner/example-repo$' -e '^fresh_user 2$' <<<"$script" | cut -d: -f2- | tr '\n' ' ')" \
+  "chown -R 0:0 /opt/actions-runner/example-repo fresh_user 2 "
 eq "$(grep -c '^fresh_user 2$' <<<"$script")" 1
 eq "$(grep -c '^chown -R 1002:1002 /opt/actions-runner/example-repo$' <<<"$script")" 1
 eq "$(grep -c '^chmod 700 /opt/actions-runner/example-repo$' <<<"$script")" 1
