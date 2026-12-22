@@ -10,9 +10,9 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION=0.5.1
+readonly VERSION=0.6.0
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
-readonly UPKEEP=3
+readonly UPKEEP=4
 # The first upkeep whose container stops taking jobs when asked (start_script: SIGUSR1, SIGUSR2)
 readonly DRAIN_UPKEEP=3
 
@@ -93,9 +93,11 @@ readonly BLOCKED6='::/127, ::ffff:0:0/96, 64:ff9b:1::/48, 100::/64, 2001:db8::/3
 
 # Packages in the container. "base" is what the runner and its setup need; "ci" adds what common CI jobs expect from
 # GitHub's own Ubuntu image and cannot install without root: compilers, Java, Chromium's libraries and fonts for
-# Playwright, and the tools that cross-compile Windows installers (NSIS, LLVM, clang).
+# Playwright, the tools that cross-compile Windows installers (NSIS, LLVM, clang), what a Tauri app builds against
+# (WebKitGTK 4.1, libsoup 3, librsvg, the Ayatana tray indicator; xauth for xvfb-run), and Tesseract OCR with
+# Russian. Adding to a set changes the setup: UPKEEP goes up with it, so that `upgrade` installs the additions.
 readonly PACKAGES_BASE='ca-certificates curl git git-lfs unzip zip xz-utils zstd jq tar gzip bzip2 iproute2 procps file less openssh-client tzdata locales'
-readonly PACKAGES_CI='build-essential pkg-config cmake python3 default-jre-headless nsis lld llvm clang xvfb libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf fonts-noto-cjk'
+readonly PACKAGES_CI='build-essential pkg-config cmake python3 default-jre-headless nsis lld llvm clang xvfb libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf fonts-noto-cjk libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev xauth tesseract-ocr tesseract-ocr-rus'
 
 # ---------------------------------------------------------------------------------------------------------------
 # Output
@@ -1203,8 +1205,9 @@ cmd_apply_planned() {
   [[ -f $PLANNED ]] || return 0
   preflight
   local payload idle=0 k
-  # stopped: called off (set --cancel lets the runners take jobs again), or the machine shuts down
-  trap 'exit 143' TERM INT HUP
+  # stopped: called off (set --cancel lets the runners take jobs again), or the machine shuts down. Neither is a
+  # failure: an exit status of 143 would leave systemd listing the service as failed (the machine "degraded")
+  trap 'exit 0' TERM INT HUP
   until node_down; do
     # again and again: the container may start again meanwhile, and a new start script takes jobs until told
     payload=$(payload_pid || true)
@@ -1429,14 +1432,24 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 SOURCES
 echo '--> packages (this takes a while the first time)'
 apt-get update -qq
-# apt-get with what it will download, then a line at each fifth of the download and of the installation
+# apt-get with what it will download, then a line at each fifth of the download and of the installation. The status
+# lines are read by bash: mawk, this system's awk, holds piped input until its buffer fills, so the lines came at the end
 apt_progress() {
-  local what=\$1
+  local what=\$1 kind pct d=0 i=0
   shift
   echo "    \$what: \$(apt-get -y -qq --print-uris "\$@" | awk '{ n++; s += \$3 } END { printf "%d packages to download, %.0f MB", n, s / 1048576 }')"
-  apt-get -y -q -o APT::Status-Fd=3 -o Dpkg::Options::=--force-confold "\$@" 3>&1 >/dev/null | awk -F: -v what="\$what" '
-    \$1 == "dlstatus" && int(\$3 / 20) > d { d = int(\$3 / 20); printf "    %s: %d%% downloaded\\n", what, d * 20; fflush() }
-    \$1 == "pmstatus" && int(\$3 / 20) > i { i = int(\$3 / 20); printf "    %s: %d%% installed\\n", what, i * 20; fflush() }'
+  apt-get -y -q -o APT::Status-Fd=3 -o Dpkg::Options::=--force-confold "\$@" 3>&1 >/dev/null |
+    while IFS=: read -r kind _ pct _; do
+      pct=\${pct%%.*}
+      [[ \$pct =~ ^[0-9]+\$ ]] || continue
+      if [[ \$kind == dlstatus ]] && ((pct / 20 > d)); then
+        d=\$((pct / 20))
+        echo "    \$what: \$((d * 20))% downloaded"
+      elif [[ \$kind == pmstatus ]] && ((pct / 20 > i)); then
+        i=\$((pct / 20))
+        echo "    \$what: \$((i * 20))% installed"
+      fi
+    done
 }
 apt_progress updates full-upgrade
 apt_progress packages install --no-install-recommends $packages
@@ -2376,7 +2389,7 @@ Usage: sudo node-runner COMMAND [OPTIONS]
   pause       stop taking jobs, also after a reboot      resume   take jobs again
   update      install the latest release of node-runner if it is newer, then upgrade the container with it
   upgrade     update the container's packages and setup (run a newer node-runner to update it)
-  unregister  remove one registration: unregister NAME
+  unregister  remove one registration: unregister KEY (the repository's path, as owner-repo)
   uninstall   remove the container, its caches and the service
   version     print the version
 
@@ -2400,7 +2413,8 @@ Options for install and set:
   --proxy URL          HTTP proxy for the runner and jobs (none to remove); a proxy on 127.0.0.1 works too
   --allow LIST         private endpoints jobs may still reach, e.g. "10.0.0.5:3142" (none to clear)
   --mirror URL         Ubuntu mirror for the container (default: this machine's)
-  --packages ci|base   ci (default) adds compilers, Java, Playwright's libraries and Windows cross tools
+  --packages ci|base   ci (default) adds compilers, Java, Playwright's libraries, Windows cross tools, Tauri's
+                       libraries and Tesseract OCR
   --extra-packages "a b"  more Ubuntu packages for the container
   --auto-update on|off  install newer releases of node-runner by itself, once a day (default off; see the README)
 
@@ -2724,7 +2738,7 @@ cmd_unregister() {
   load_node
   refuse_if_planned
   local inst=${POSITIONAL[0]-}
-  [[ -n $inst && -f $RUNNERS_DIR/$inst.conf ]] || die "unregister NAME, one of: $(instances | tr '\n' ' ')"
+  [[ -n $inst && -f $RUNNERS_DIR/$inst.conf ]] || die "unregister KEY, one of: $(instances | tr '\n' ' ')"
   conf_read "$RUNNERS_DIR/$inst.conf"
   local url=${CFG[URL]} token=''
   if [[ ${OPT[token_stdin]-} == 1 ]]; then read_token token removal; fi

@@ -94,3 +94,6 @@ end-to-end test's planned changes waited about ten seconds and never came near t
   and for a node that should run but does not, how to start it again.
 - The end-to-end test plans a change during a job that runs longer than 90 s after the plan, in both package sets,
   and checks that the planned service did not fail and that the runner listens again.
+- From 0.6.0 the planned service exits 0 when it is stopped while it waits (`set --cancel`, a shutdown). It exited
+  143, which systemd counts as a failure for a service it stops, so after every `set --cancel` it listed the service
+  as failed and the machine as "degraded". The change still waits after a shutdown: the service stays enabled.

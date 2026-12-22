@@ -36,6 +36,12 @@ oneshot that has run longer than that is killed at once.
   and was killed in the same second ("start operation timed out"), before it started the runner; read in
   `service_coldplug_timeout` and `service_load` (service.c, v255). Seen 1×.
 
+**A service that traps SIGTERM to stop must exit 0 (or list its status in `SuccessExitStatus=`).** systemd counts
+`exit 143` as a failure, unlike death by the signal itself, and lists the unit as failed until `reset-failed`, also
+once its file is gone.
+- 2026-12-22: the end-to-end journal showed "Failed with result 'exit-code'" for the planned service after each
+  `set --cancel`; the machine stayed "degraded". Seen 1×.
+
 **Test a wait at the length real use gives it.** The end-to-end test's planned changes waited about ten seconds for
 their job; real jobs run for minutes, past systemd's 90 s defaults, and only real use found the timeout above.
 - 2026-12-22: the first planned change on the first owner's node left it stopped; the test now runs a job longer
@@ -180,6 +186,15 @@ prefers IPv4 and times out.** A speed test with curl looks fine on such a networ
 - 2026-12-22: on the first owner's machine each of debootstrap's downloads waited about 100 s over IPv6, while curl
   measured 54 MB/s from the same mirror; `inet4_only = on` in the machine's `/etc/wgetrc` made the install fast.
   Seen 1×.
+
+**A progress line is live only if every program between the status and the screen passes each line on at once: test
+it with a stand-in that waits between lines.** mawk, Ubuntu's awk and the only one a minimal system has, reads a pipe
+in blocks and holds its lines until the block fills or the pipe ends, `fflush()` or not; the end-to-end test only
+checked that the lines were there.
+- 2026-12-22: on CI (run 51156795422, ci package set, a slow mirror) "81 packages to download" was followed three
+  minutes later by all ten of its progress lines in the same second, and the next 386 MB showed no line in 32
+  minutes, until the job's timeout; mawk 1.3.4 20240123 printed five lines written a second apart all at the end.
+  The status lines are now read by bash. Seen 1×.
 
 **A command that ends with "start the node" must keep a paused node paused.** `upgrade` enabled and started the
 service whenever a runner was registered, so it undid `pause`; an automatic update would have done so unattended.

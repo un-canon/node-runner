@@ -15,7 +15,7 @@ On Ubuntu 24.04 or later (x86_64 or arm64; a physical machine or a full virtual 
 curl -fsSLO https://github.com/un-canon/node-runner/releases/latest/download/node-runner
 curl -fsSLO https://github.com/un-canon/node-runner/releases/latest/download/node-runner.sha256
 sha256sum -c node-runner.sha256
-sudo bash node-runner install --url https://github.com/OWNER/REPO --labels heavy --cpus 8 --memory 16
+sudo bash node-runner install --url https://github.com/OWNER/REPO --labels heavy,un-canon-node --cpus 8 --memory 16
 ```
 
 The installer asks for anything you leave out, then for the **registration token** (input hidden). The token comes
@@ -25,11 +25,11 @@ from an admin of the repository: *Settings > Actions > Runners > New self-hosted
 
 The first install takes a few minutes and shows how far it has got: it builds the container's Ubuntu from your
 machine's own apt mirror and installs what CI jobs usually need (compilers, Java, Playwright's browser libraries and
-fonts, NSIS and LLVM for Windows cross builds). Downloads try IPv4 first and give up on a stalled connection after a
-minute, retrying, so a network whose IPv6 path stalls does not stall the install. At the end it checks the isolation
-from inside the container and prints the result. If it stops part way (a lost connection, Ctrl+C), it ends its
-downloads too; run the same command again and it picks up where it stopped. Over SSH, running it inside `tmux` keeps
-it going when the connection drops.
+fonts, NSIS and LLVM for Windows cross builds, WebKitGTK and the other libraries Tauri apps build against, Tesseract
+OCR). Downloads try IPv4 first and give up on a stalled connection after a minute, retrying, so a network whose IPv6
+path stalls does not stall the install. At the end it checks the isolation from inside the container and prints the
+result. If it stops part way (a lost connection, Ctrl+C), it ends its downloads too; run the same command again and
+it picks up where it stopped. Over SSH, running it inside `tmux` keeps it going when the connection drops.
 
 Workflows then pick the runner by its labels:
 
@@ -186,16 +186,23 @@ Details: [ADR-0007](docs/adr/0007-reports-to-a-monitor.md).
 
 ## For the repository's admin
 
-- One machine can serve several repositories: `sudo node-runner register --url https://github.com/OWNER/OTHER`
-  asks for that repository's token and adds a second runner in the same container.
+- One machine can serve several repositories: `sudo node-runner register --url https://github.com/OWNER/OTHER
+  --name NAME --labels heavy,un-canon-node` asks for that repository's token and adds a runner for it in the same
+  container. Give it the name and labels of the first, so that it shows as the same machine. All the runners share
+  the node's CPUs and memory, one job per repository at a time: each job sees the whole limit in
+  `/sys/fs/cgroup/memory.max`, so jobs that size their workers from it can together go past it. The runners also
+  run as one user in the container, so a job of one repository could read another runner's GitHub credentials and
+  take that repository's jobs, with its secrets: register several repositories only when their jobs may act for
+  each other.
 - GitHub adds the labels `self-hosted`, `Linux` and `X64` (or `ARM64`). node-runner adds `node-runner`, so that tools
   can tell its runners from others (runners registered before 0.3.0 get it when they register again); `--labels`
-  adds yours.
+  adds yours. Labels added on GitHub's page stay on that registration only: a runner registered again gets just the
+  ones `--labels` gives, so give them all.
 - GitHub cannot rename a runner: register it again under the new name, with a new token and the same labels, then
-  delete the old entry, which stays behind as offline: `sudo node-runner unregister NAME` (`status` lists the names;
-  it waits for a running job), then `sudo node-runner register --url https://github.com/OWNER/REPO --labels heavy
-  --name NEW-NAME`.
-- Removing access: delete the runner under *Settings > Actions > Runners*. `sudo node-runner unregister NAME` and
+  delete the old entry, which stays behind as offline: `sudo node-runner unregister KEY` (the key is the repository's
+  path, such as `owner-repo`; `unregister` alone lists them; it waits for a running job), then
+  `sudo node-runner register --url https://github.com/OWNER/REPO --labels heavy,un-canon-node --name NEW-NAME`.
+- Removing access: delete the runner under *Settings > Actions > Runners*. `sudo node-runner unregister KEY` and
   `uninstall` clean up the machine.
 - Jobs on this runner get `/sys/fs/cgroup/memory.max` and `cpu.max` with the owner's limits, to size test workers.
 
