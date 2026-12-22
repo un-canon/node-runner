@@ -53,6 +53,19 @@ gets the kept capabilities as inheritable ones, which a child keeps unless it cl
 - 2026-12-22: read in nspawn.c (v255) for the start script of ADR-0008; `check` compares its capabilities with the
   four it keeps (`00000000000001e0`). Seen 1×.
 
+**Never run a program of the container as the machine's root: run the machine's own in the container's namespace
+(`mount -N`, `nsenter --net`).** `nsenter --mount` takes the container's root directory with it, so the `mount` it
+ran was the container's: set-uid to the container's root, which the idmapped root file system shows the machine as
+an unprivileged id, it ran without root's rights. Not set-uid, it would have been a file the container's root can
+change, run as the machine's root.
+- 2026-12-22: 0.7.0's second CI run: the start stopped at the hidepid remount with "must be superuser to use
+  mount" (libmount's words for EPERM when the effective uid is not 0). Reproduced locally with a set-uid `mount` of
+  uid 100000 bound over `/usr/bin/mount` in a namespace; the machine's `mount -N` works there. Seen 1×.
+
+**A remount sets the mount's flags anew: name those to keep.** `mount -o remount,hidepid=invisible /proc` in the
+container's namespace dropped nspawn's `nosuid,nodev,noexec`; the remount now names them, and `check` makes sure.
+- 2026-12-22: seen in the same local reproduction. Seen 1×.
+
 ## pasta
 
 **Always pass `-t none -u none -T none -U none` (or the one port meant).** pasta's defaults (`auto`) forward every
@@ -78,7 +91,8 @@ the container's init runs under another uid. `ip netns attach` works the same wa
 
 **Run the end-to-end test before calling the installer done.** Each of the first four CI runs found a bug no unit
 test could (an apt mirror list, a shadowed variable, the namespace and the device policy above).
-- 2026-12-22. Seen 1×.
+- 2026-12-22. 0.7.0's first two CI runs found two more: the runner archive's owner, and the hidepid remount above.
+  Seen 1×.
 
 ## Bash
 

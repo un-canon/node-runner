@@ -68,7 +68,11 @@ What the GitHub runner (2.339.1) does with job hooks, read in its source:
   stopping) to a file only root can change and wakes the supervisors with SIGURG, whose default action is to ignore
   it, so a supervisor that is still starting is not killed by it and reads the state once it is ready.
 - **Other users' processes are hidden.** Before the container's network comes up, and so before any runner starts,
-  the host remounts the container's `/proc` with `hidepid=invisible`: a job sees only its own user's processes.
+  the host remounts the container's `/proc` with `hidepid=invisible`: a job sees only its own user's processes. The
+  host's own `mount` does it, in the container's mount namespace (`mount -N`), so no program of the container runs
+  as the machine's root. (The container's `mount` is set-uid to the container's root: started from the host through
+  `nsenter --mount`, it runs as that unprivileged id and may not mount.) A remount sets the mount's flags anew, so it
+  names the `nosuid`, `nodev` and `noexec` nspawn mounted `/proc` with.
 - **One job at a time.** The start script creates `/run/node-runner/job.lock` (root's, readable by all). The
   job-started hook takes the lock before anything else. While another job holds it, the hook says in the job's log
   that the job waits for the node's other job, marks `_history/waiting` for `status`, and once it has the lock says
@@ -83,7 +87,8 @@ What the GitHub runner (2.339.1) does with job hooks, read in its source:
   runner deletes everything of its user's in `/tmp`, as a job that was cut off never ran its completed hook.
 - `check` runs its probe as each runner's user. With more than one runner it also checks, as each user, that no
   other runner's directory or home can be read and none of its processes seen; from the host it checks that the
-  start script has exactly the four capabilities. `shell --runner KEY` opens a shell as that runner's user.
+  start script has exactly the four capabilities, and that the container's `/proc` hides other users' processes and
+  is still `nosuid`, `nodev` and `noexec`. `shell --runner KEY` opens a shell as that runner's user.
 
 ## Consequences
 

@@ -298,6 +298,10 @@ expect "jobs see a 3 GB memory limit" eq "$(in_job 'cat /sys/fs/cgroup/memory.ma
 expect "jobs run as uid 1001 in the container" eq "$(in_job 'id -u')" 1001
 expect "a job sees only its own user's processes" eq "$(in_job 'for p in /proc/[0-9]*; do stat -c %u "$p"; done 2>/dev/null | sort -u')" 1001
 leader=$(machinectl show node-runner --property=Leader --value)
+proc_mount=$(awk '$5 == "/proc" && $(NF - 2) == "proc" { m = $6 " " $NF } END { print m }' "/proc/$leader/mountinfo")
+expect "the container's /proc hides other users' processes and is still nosuid, nodev and noexec ($proc_mount)" \
+  bash -c '[[ ,$1, == *,nosuid,* && ,$1, == *,nodev,* && ,$1, == *,noexec,* && ,$2, == *,hidepid=invisible,* ]]' _ \
+  "${proc_mount% *}" "${proc_mount#* }"
 host_uid=$(stat -c %u "/proc/$leader")
 expect "the container's processes are an unprivileged uid range on this machine ($host_uid)" test "$host_uid" -ge 65536
 start_pid=$(pgrep -P "$leader" | head -n 1)

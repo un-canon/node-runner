@@ -455,6 +455,33 @@ eq "$(grep -c "^  ok    example-two runs as me (uid $(id -u))" <<<"$out")" 1
 eq "$(grep -c '^  FAIL  me sees processes of uids 0 ' <<<"$out")" 1
 eq "$(grep -c '^  FAIL  there is no runner directory of example-x to test' <<<"$out")" 1
 
+it "the check finds a /proc that shows every user's processes, or that lost a flag nspawn mounted it with"
+# the container's /proc as nspawn mounts it, then after the remount (mountinfo: the options, optional fields, a dash,
+# the type, the source, the filesystem's options)
+nspawn='1490 1478 0:73 / /proc rw,nosuid,nodev,noexec,relatime shared:752 master:3 - proc proc rw'
+hidden='1490 1478 0:73 / /proc rw,nosuid,nodev,noexec,relatime shared:752 master:3 - proc proc rw,hidepid=invisible'
+sys='1491 1490 0:73 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw'
+eq "$(proc_faults <<<"$hidden")" ""
+eq "$(proc_faults <<<"$hidden"$'\n'"$sys")" ""
+eq "$(proc_faults <<<"$nspawn")" "the container's /proc shows every user's processes (no hidepid)"
+eq "$(proc_faults <<<"${hidden/nodev,/}")" "the container's /proc is not nodev"
+eq "$(proc_faults <<<"${hidden/nosuid,nodev,noexec,/}")" "the container's /proc is not nosuid
+the container's /proc is not nodev
+the container's /proc is not noexec"
+# where mounts are stacked on /proc, the one on top counts: the last in the table
+eq "$(proc_faults <<<"${nspawn/1490/1480}"$'\n'"$hidden")" ""
+eq "$(proc_faults <<<"$hidden"$'\n'"${nspawn/1490/1500}")" "the container's /proc shows every user's processes (no hidepid)"
+eq "$(proc_faults <<<"$sys")" "the container has no /proc"
+eq "$(proc_faults <<<"${hidden/- proc proc/- tmpfs tmpfs}")" "the container has no /proc"
+
+it "this machine's own mount hides the container's processes and keeps /proc's flags: no program of the container runs as root here"
+attach=$(sed -n '/^cmd_attach() {/,/^}/p' "$here/../node-runner")
+eq "$(grep -cF 'mount -N "/proc/$leader/ns/mnt" --options-source=disable -i -n -o "remount,$PROC_FLAGS,hidepid=invisible" /proc' <<<"$attach")" 1
+eq "$PROC_FLAGS" nosuid,nodev,noexec
+# nsenter into the container's mount namespace but not its user namespace runs the container's programs as this
+# machine's root (and a set-uid one as the container's root, without root's rights here)
+eq "$(grep -v '^[[:space:]]*#' "$here/../node-runner" | grep 'nsenter' | grep -- '--mount' | grep -vc -- '--all\|--user')" 0
+
 it "a job that waits for the node's other job says so in its log, and how long it waited"
 hook=$(job_started_hook)
 ok sh -n <<<"$hook"
