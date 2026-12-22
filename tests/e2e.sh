@@ -429,7 +429,8 @@ wait_for 60 "the change was made once the job had finished" gone /etc/node-runne
 expect "the running job ended as a success" test "$(said 'fake runner: job done')" -ge $((done_before + 1))
 expect "no job failed" eq "$(said 'fake runner: job failed')" "$failed_before"
 expect "the unit keeps 2 GB for the next start" grep -qx 'MemoryMax=2G' /etc/systemd/system/node-runner.service
-expect "the planned service is gone" gone /etc/systemd/system/node-runner-planned.service
+# (the service removes its own unit right after the change file, once systemctl has disabled it)
+wait_for 10 "the planned service is gone" gone /etc/systemd/system/node-runner-planned.service
 wait_for 60 "the runner listens again" listening_since "$heard" 1
 wait_for 30 "the job queued meanwhile runs now" jobs_started $((started_before + 2))
 expect "it got 2 GB: it ran after the change" bash -c "journalctl -u node-runner -o cat --no-pager | grep 'fake runner: job started' | tail -n 1 | grep -q 'memory.max $((2 * 1024 * 1024 * 1024))$'"
@@ -477,6 +478,8 @@ fi
 expect "the container's files are on their disk" mountpoint -q "$rootfs"
 expect "jobs see an 8 GB disk" eq "$(disk_in_job)" 8
 expect "status shows the disk" bash -c "'$nr' status | grep -q 'disk     [0-9]* GB used of 8 GB'"
+# (written out first: until then the container's writes wait in memory, and the image does not show them yet)
+sync
 used_mb=$(df -BM --output=used "$rootfs" | tail -n 1 | tr -dc 0-9)
 expect "the image takes what the container holds ($used_mb MB) and little more: $(allocated) MB" allocated_below $((used_mb + 600))
 expect "node-runner check passes" "$nr" check
