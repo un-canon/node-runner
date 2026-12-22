@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION=0.5.0
+readonly VERSION=0.5.1
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
 readonly UPKEEP=3
 # The first upkeep whose container stops taking jobs when asked (start_script: SIGUSR1, SIGUSR2)
@@ -423,6 +423,26 @@ report_json() {
   [[ ! $7 =~ ^[0-9]+$ ]] || disk=$7
   printf '{"name":%s,"phase":"%s","working":%s,"agent":"node-runner","client":"%s","memoryGb":%s,"cpus":%s,"diskGb":%s,"faults":[%s]}' \
     "$(json_str "$1")" "$2" "$3" "$4" "${6:-null}" "${5:-null}" "$disk" "$8"
+}
+
+# The node's state in status, from the service's ActiveState and SubState, whether it starts at boot (1), its Result,
+# and whether a job runs (1). The service is "activating" while the container starts (until nspawn says it is up)
+# and while systemd waits to start it again after a failure (auto-restart).
+node_state() {
+  case $1 in
+    active) if [[ $5 == 1 ]]; then echo 'running a job'; else echo 'online, idle'; fi ;;
+    activating) if [[ $2 == auto-restart* ]]; then echo "restarting after a failure (${4:-failed})"; else echo starting; fi ;;
+    deactivating) echo stopping ;;
+    *)
+      if [[ $3 != 1 ]]; then
+        echo paused
+      elif [[ -z $4 || $4 == success ]]; then
+        echo stopped
+      else
+        echo "stopped ($4)"
+      fi
+      ;;
+  esac
 }
 
 # The node's phase in a report: from the node-runner command that holds the lock (if any), whether a change waits for
@@ -1136,15 +1156,19 @@ plan_change() {
   systemctl enable --quiet "$PLANNED_UNIT.service"
   systemctl start --no-block "$PLANNED_UNIT.service"
 }
-# Removes the planned change and its service; the service itself passes "self", as it must not stop itself
+# Removes the planned change and its service. The service itself passes "self": it must not stop itself, and systemd
+# must not reload while it still runs. A unit whose file is gone loads as not-found, with systemd's default start
+# timeout (90 s) in place of its own (infinity), counted from when it started: after a job longer than that, systemd
+# would kill it at once. systemd forgets the unit at its next reload.
 remove_planned() {
   rm -f "$PLANNED"
   [[ -e /etc/systemd/system/$PLANNED_UNIT.service ]] || return 0
   if [[ ${1-} == self ]]; then
-    systemctl disable --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
-  else
-    systemctl disable --now --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
+    systemctl disable --no-reload --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$PLANNED_UNIT.service"
+    return 0
   fi
+  systemctl disable --now --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
   rm -f "/etc/systemd/system/$PLANNED_UNIT.service"
   systemctl daemon-reload
 }
@@ -1205,11 +1229,12 @@ cmd_apply_planned() {
   save_node
   write_unit
   refresh_env
-  remove_planned self
-  trap - EXIT
-  say "node-runner: made the planned change: $what"
-  # not start_node: at boot the container waits for this service to finish
+  # The runner's start is queued before this service removes itself, and runs once the service has ended (it is
+  # ordered after it), however the service ends. Not start_node, which would wait for that start, and so for itself.
   if systemctl is-enabled --quiet "$UNIT"; then systemctl start --no-block "$UNIT" || true; fi
+  trap - EXIT
+  remove_planned self
+  say "node-runner: made the planned change: $what"
   report_soon
 }
 
@@ -2830,6 +2855,9 @@ cmd_upgrade() {
   preflight
   load_node
   refuse_if_planned
+  # No change waits, so a planned service that systemd still lists as failed is stale (0.5.0 left one behind when it
+  # had waited more than 90 s for a job); it would keep the machine "degraded"
+  systemctl reset-failed "$PLANNED_UNIT.service" 2>/dev/null || true
   local self running=0
   self=$(self_path)
   if ! cmp -s "$self" "$BIN"; then install -m 755 "$self" "$BIN"; fi
@@ -2937,20 +2965,30 @@ cmd_logs() {
 cmd_status() {
   preflight
   load_node
-  local state='stopped' inst
+  local state plain='' inst
   if [[ ! -f $UNIT_FILE ]]; then
     state="${YELLOW}not set up${RESET}: the install stopped part way; run the install command again"
   elif [[ -z $(instances) ]]; then
     state="${YELLOW}no runner registered${RESET}: sudo node-runner register --url URL"
-  elif systemctl is-active --quiet "$UNIT"; then
-    if busy; then state="${GREEN}running a job${RESET}"; else state="${GREEN}online, idle${RESET}"; fi
-  elif systemctl is-enabled --quiet "$UNIT" 2>/dev/null; then
-    state="${RED}stopped$(systemctl show "$UNIT" --property=Result --value | sed 's/^success$//; s/^./ (&/; s/.$/&)/')${RESET}"
   else
-    state='paused'
+    local active sub enabled=0 job=0
+    active=$(systemctl show "$UNIT" --property=ActiveState --value)
+    sub=$(systemctl show "$UNIT" --property=SubState --value)
+    systemctl is-enabled --quiet "$UNIT" 2>/dev/null && enabled=1
+    [[ $active != active ]] || ! busy || job=1
+    plain=$(node_state "$active" "$sub" "$enabled" "$(systemctl show "$UNIT" --property=Result --value)" "$job")
+    case $plain in
+      running* | online*) state=$GREEN$plain$RESET ;;
+      starting | stopping | restarting*) state=$YELLOW$plain$RESET ;;
+      stopped*) state=$RED$plain$RESET ;;
+      *) state=$plain ;;
+    esac
   fi
   say "${BOLD}node-runner $VERSION${RESET} (container upkeep ${NODE[UPKEEP]}/$UPKEEP)"
   say "  state    $state"
+  # (a change that waits says what makes it, below)
+  [[ $plain != stopped* || -f $PLANNED ]] ||
+    say "           start it again: sudo node-runner resume (why it stopped: sudo node-runner logs)"
   if [[ -f $PLANNED ]]; then
     local since planned_state
     conf_read "$PLANNED"
@@ -3099,7 +3137,11 @@ cmd_uninstall() {
     "/etc/systemd/system/$PLANNED_UNIT.service.d" "/etc/systemd/system/$MOUNT_UNIT.d" \
     "/etc/systemd/system/$REPORT_UNIT.service.d" "/etc/systemd/system/$REPORT_UNIT.timer.d"
   systemctl daemon-reload
-  systemctl reset-failed "$UNIT" 2>/dev/null || true
+  # systemd lists a unit that failed until told to forget it, also once its file is gone
+  local u
+  for u in "$UNIT" "$PLANNED_UNIT.service" "$UPDATE_UNIT.service" "$REPORT_UNIT.service" "$MOUNT_UNIT"; do
+    systemctl reset-failed "$u" 2>/dev/null || true
+  done
   rm -rf --one-file-system "$STATE_DIR"
   rm -rf "$CONF_DIR" "$RUN_DIR"
   rm -f "$BIN" "$BIN.previous"

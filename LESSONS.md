@@ -29,6 +29,18 @@ sixth start within 10 s ("start-limit-hit"), marks the unit failed and drops tha
   failed on CI (run 51063901002, ci package set) at "the journal says so once": both starts meant to bring a
   refusal were refused by systemd instead (the base set passed). Seen 1×.
 
+**A unit must not reload systemd after removing its own unit file while it still runs.** The reload loads it as
+not-found, with systemd's default start timeout (90 s) in place of its own, counted from when its start began: a
+oneshot that has run longer than that is killed at once.
+- 2026-12-22: the planned service made a disk change after waiting two minutes for a job, removed its unit, reloaded,
+  and was killed in the same second ("start operation timed out"), before it started the runner; read in
+  `service_coldplug_timeout` and `service_load` (service.c, v255). Seen 1×.
+
+**Test a wait at the length real use gives it.** The end-to-end test's planned changes waited about ten seconds for
+their job; real jobs run for minutes, past systemd's 90 s defaults, and only real use found the timeout above.
+- 2026-12-22: the first planned change on the first owner's node left it stopped; the test now runs a job longer
+  than 90 s while a change waits. Seen 1×.
+
 ## pasta
 
 **Always pass `-t none -u none -T none -U none` (or the one port meant).** pasta's defaults (`auto`) forward every
