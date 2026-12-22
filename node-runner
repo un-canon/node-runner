@@ -606,6 +606,9 @@ report_service_text() {
 Description=node-runner: report this node to its monitor
 Documentation=https://github.com/un-canon/node-runner
 ConditionPathExists=$REPORT_KEY
+# A report goes after every change, and changes can come in a burst; with systemd's default limit (5 starts in 10 s)
+# it would refuse the next reports for a while and mark the unit failed. Each run is short, and nothing restarts it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

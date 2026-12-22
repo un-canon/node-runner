@@ -3,7 +3,7 @@
 Mistakes and surprises worth not repeating. Each entry: a one-sentence rule, why, the evidence, and how often it
 was seen (distinct days). A lesson seen on three days becomes a rule in AGENTS.md.
 
-## systemd-nspawn
+## systemd and systemd-nspawn
 
 **With `--private-users`, let nspawn create the network namespace (`--private-network`) and attach to it from the
 host; do not pass `--network-namespace-path`.** systemd 255 joins the given namespace after creating the user
@@ -22,6 +22,12 @@ gigabytes to `/tmp`; GitHub's runners keep it on disk.
 
 **A minbase debootstrap has no time zone data: use `--timezone=off`.**
 - 2026-12-22: "Failed to mount /etc/localtime". Seen 1×.
+
+**A oneshot service that commands start after each change needs `StartLimitIntervalSec=0`.** systemd refuses a
+sixth start within 10 s ("start-limit-hit"), marks the unit failed and drops that run.
+- 2026-12-22: the end-to-end test of reports, which starts the report service about once a second while it waits,
+  failed on CI (run 51063901002, ci package set) at "the journal says so once": both starts meant to bring a
+  refusal were refused by systemd instead (the base set passed). Seen 1×.
 
 ## pasta
 

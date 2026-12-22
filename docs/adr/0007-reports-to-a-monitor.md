@@ -71,6 +71,8 @@ application for that path, and it can be revoked at Access at any time.
    - One more report goes right after a change worth showing: `register`, `unregister`, `pause`, `resume`, `set`,
      a drain, `upgrade`, and a planned change made.
    - A failed report is not retried before the next run.
+   - The report service has no start limit (`StartLimitIntervalSec=0`): with systemd's default, a burst of changes
+     would make it refuse reports for a while and mark the unit failed. Each run is short, and nothing restarts it.
    - Nothing in the answer is acted on. The answer's `Team-Time` header (the monitor's clock) is read for the clock
      check (item 6); the rest is ignored. Remote changes of the limits, if they come, need a switch of their own
      and an ADR of their own.

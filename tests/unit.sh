@@ -509,11 +509,14 @@ EOF
 )" "1766404900 kill
 1766404901 kill"
 
-it "the report runs as a oneshot service, only while the key is kept, every 30 s from a second after boot"
+it "the report runs as a oneshot service with no start limit, only while the key is kept, every 30 s from a second after boot"
 unit=$(report_service_text)
 eq "$(grep -c "^ConditionPathExists=$REPORT_KEY$" <<<"$unit")" 1
 eq "$(grep -c "^ExecStart=$BIN _report$" <<<"$unit")" 1
 eq "$(grep -c '^Type=oneshot$' <<<"$unit")" 1
+# (reports go after every change, which can come in a burst; systemd's default limit would refuse them, and fail the
+# unit, after 5 starts in 10 s)
+eq "$(sed -n '/^\[Unit\]$/,/^\[Service\]$/p' <<<"$unit" | grep -c '^StartLimitIntervalSec=0$')" 1
 unit=$(report_timer_text)
 eq "$(grep -c '^OnActiveSec=1s$' <<<"$unit")" 1
 eq "$(grep -c '^OnUnitActiveSec=30s$' <<<"$unit")" 1
