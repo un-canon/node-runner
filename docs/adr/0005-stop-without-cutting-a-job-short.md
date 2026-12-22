@@ -55,8 +55,8 @@ What the GitHub runner (2.339.1) does, read in its source:
   memory; a new proxy or allow list), or any change given with `--after-job`, while a job runs. It writes the node's
   new settings to `/etc/node-runner/planned.conf`, keeps the current ones, and starts `node-runner-planned.service`:
   a oneshot that drains (sending SIGUSR1 again every 2 s, so a container that restarts meanwhile drains too), waits
-  until the container has stopped, makes the change under the node's lock, removes itself and starts the runner
-  again; a paused node stays paused. The service is ordered before `node-runner.service` and enabled while a change
+  until the container has stopped, makes the change under the node's lock, queues the runner's start and removes
+  itself without reloading systemd (see the amendment); a paused node stays paused. The service is ordered before `node-runner.service` and enabled while a change
   waits, so a change cut short by a shutdown is made at the next boot, before the runners start; making it is
   idempotent. Should making it fail, the runner starts again as it was and `status` says so. `status` shows a
   waiting change; `set --cancel` calls it off (SIGUSR2, no restart). While a change waits, the other commands that
@@ -73,3 +73,24 @@ What the GitHub runner (2.339.1) does, read in its source:
   runner of the end-to-end test logs the same line; a new runner pin is checked against the worker's source.
 - While a change waits, the planned service's start job stays open for as long as the job runs; a manual
   `systemctl start node-runner` meanwhile waits for it.
+
+## Amendment (0.5.1): the planned service removes itself without reloading systemd
+
+On the first owner's node a first disk cap, planned during a job, was made, but the runner did not start again. The
+planned service's journal says "made the planned change", then, in the same second, "start operation timed out.
+Terminating." The service had removed its own unit file and reloaded systemd. A unit whose file is gone loads as
+not-found, without the settings of that file: `TimeoutStartSec=infinity` gave way to systemd's default (90 s). After a
+reload systemd counts a start timeout from when the start began (`service_coldplug_timeout` in systemd 255), and the
+service had waited more than two minutes for the job, so systemd killed it at once, before it started the runner. The
+end-to-end test's planned changes waited about ten seconds and never came near the 90 s.
+
+- The service queues the runner's start (`systemctl start --no-block`) before it removes itself. The start runs once
+  the service has ended, as the runner is ordered after it, whether the service ends normally or is killed.
+- It removes itself with `systemctl disable --no-reload` and the file, and does not reload systemd; systemd forgets
+  the unit at its next reload. Other commands that remove it (`set --cancel`, `uninstall`) stop it first and reload.
+- `upgrade` clears a planned service that systemd still lists as failed while no change waits (0.5.0 left one behind
+  this way, which kept the machine "degraded"); `uninstall` clears every node-runner unit that failed.
+- `status` says `starting`, `stopping` or `restarting after a failure` while systemd does so, where it said `stopped`,
+  and for a node that should run but does not, how to start it again.
+- The end-to-end test plans a change during a job that runs longer than 90 s after the plan, in both package sets,
+  and checks that the planned service did not fail and that the runner listens again.

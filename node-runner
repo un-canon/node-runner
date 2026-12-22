@@ -1156,15 +1156,19 @@ plan_change() {
   systemctl enable --quiet "$PLANNED_UNIT.service"
   systemctl start --no-block "$PLANNED_UNIT.service"
 }
-# Removes the planned change and its service; the service itself passes "self", as it must not stop itself
+# Removes the planned change and its service. The service itself passes "self": it must not stop itself, and systemd
+# must not reload while it still runs. A unit whose file is gone loads as not-found, with systemd's default start
+# timeout (90 s) in place of its own (infinity), counted from when it started: after a job longer than that, systemd
+# would kill it at once. systemd forgets the unit at its next reload.
 remove_planned() {
   rm -f "$PLANNED"
   [[ -e /etc/systemd/system/$PLANNED_UNIT.service ]] || return 0
   if [[ ${1-} == self ]]; then
-    systemctl disable --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
-  else
-    systemctl disable --now --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
+    systemctl disable --no-reload --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$PLANNED_UNIT.service"
+    return 0
   fi
+  systemctl disable --now --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
   rm -f "/etc/systemd/system/$PLANNED_UNIT.service"
   systemctl daemon-reload
 }
@@ -1225,11 +1229,12 @@ cmd_apply_planned() {
   save_node
   write_unit
   refresh_env
-  remove_planned self
-  trap - EXIT
-  say "node-runner: made the planned change: $what"
-  # not start_node: at boot the container waits for this service to finish
+  # The runner's start is queued before this service removes itself, and runs once the service has ended (it is
+  # ordered after it), however the service ends. Not start_node, which would wait for that start, and so for itself.
   if systemctl is-enabled --quiet "$UNIT"; then systemctl start --no-block "$UNIT" || true; fi
+  trap - EXIT
+  remove_planned self
+  say "node-runner: made the planned change: $what"
   report_soon
 }
 
