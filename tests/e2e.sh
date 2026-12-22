@@ -53,9 +53,11 @@ wait_for() {
   done
   fail "$what (waited ${seconds}s)"
 }
-# How many times the runners said "Listening for Jobs" since the epoch second $1
-listening() { journalctl -u node-runner --since "@$1" -o cat --no-pager | grep -c 'Listening for Jobs'; }
-listening_at_least() { (($(listening "$1") >= $2)); }
+# How many times the runners have said "Listening for Jobs" on this machine. A step notes the count before it acts and
+# waits for it to grow: a time stamp would also count a line from the same second, before the step.
+listening() { journalctl -u node-runner -o cat --no-pager | grep -c 'Listening for Jobs' || true; }
+# true once the runners said it $2 more times than the count $1
+listening_since() { (($(listening) >= $1 + $2)); }
 # A command in the container, as a job runs
 in_job() { "$nr" shell -c "$1"; }
 reachable() { in_job "timeout 4 bash -c 'exec 3<>/dev/tcp/$1/$2'" >/dev/null 2>&1; }
@@ -106,7 +108,7 @@ expect "a URL that is not a repository is refused" not bash "$script" install --
 expect "running from a pipe is refused" not bash -c "cat '$script' | bash -s -- version"
 
 step "install with the stand-in runner (packages: $packages)"
-since=$(date +%s)
+heard=$(listening)
 printf '%s\n' "$token1" | bash "$script" install --url https://github.com/example/one --labels heavy,big --cpus 2 \
   --memory 3 --packages "$packages" --runner-tarball "$work/runner.tgz" --token-stdin --yes 2>&1 | tee "$work/install.log"
 expect "install succeeds" eq "${PIPESTATUS[1]}" 0
@@ -114,7 +116,7 @@ expect "install reports the runner waiting for jobs" grep -q 'waiting for jobs' 
 expect "the check run by install passed" not grep -q 'FAIL' "$work/install.log"
 expect "the service is active" systemctl is-active --quiet node-runner
 expect "the service starts at boot" systemctl is-enabled --quiet node-runner
-expect "the runner listens once" listening_at_least "$since" 1
+expect "the runner listens once" listening_since "$heard" 1
 expect "a second install is refused" not bash "$script" install --yes
 
 step "isolation, from inside the container"
@@ -172,24 +174,24 @@ expect "the job finished and was recorded" eq "$(wc -l <"$history")" 2
 expect "pasta stopped with the container" eq "$(pasta_count)" 0
 
 step "resume"
-since=$(date +%s)
+heard=$(listening)
 expect "resume succeeds" "$nr" resume
 expect "the service is active again" systemctl is-active --quiet node-runner
 expect "the service starts at boot again" systemctl is-enabled --quiet node-runner
-wait_for 60 "the runner listens again" listening_at_least "$since" 1
+wait_for 60 "the runner listens again" listening_since "$heard" 1
 
 step "a failed runner restarts the container"
-since=$(date +%s)
+heard=$(listening)
 echo 3 >"$runners/example-one/exit-code"
 wait_for 60 "systemd restarted the container" bash -c "(( \$(systemctl show node-runner --property=NRestarts --value) >= 1 ))"
-wait_for 90 "the runner listens after the restart" listening_at_least "$since" 1
+wait_for 90 "the runner listens after the restart" listening_since "$heard" 1
 expect "one pasta serves the container" eq "$(pasta_count)" 1
 expect "node-runner check passes after the restart" "$nr" check
 
 step "a restart of the service (as after a reboot)"
-since=$(date +%s)
+heard=$(listening)
 expect "systemctl restart succeeds" systemctl restart node-runner
-wait_for 90 "the runner listens" listening_at_least "$since" 1
+wait_for 90 "the runner listens" listening_since "$heard" 1
 expect "one pasta serves the container" eq "$(pasta_count)" 1
 expect "the limits survived" eq "$(in_job nproc)" 1
 
@@ -210,27 +212,27 @@ expect "the runner's environment has no proxy" not grep -qi 'proxy' "$runners/ex
 expect "the proxy's port is out of reach again" not reachable 127.0.0.1 3128
 
 step "a second registration"
-since=$(date +%s)
+heard=$(listening)
 token2=$(token)
 printf '%s\n' "$token2" | "$nr" register --url https://github.com/example/two --labels heavy --runner-tarball "$work/runner.tgz" --token-stdin
 expect "register succeeds" eq "${PIPESTATUS[1]}" 0
-wait_for 90 "both runners listen" listening_at_least "$since" 2
+wait_for 90 "both runners listen" listening_since "$heard" 2
 expect "status lists both" eq "$("$nr" status | grep -c 'runner   ')" 2
 expect "the second token is stored nowhere" nowhere "$token2" /etc/node-runner /var/lib/node-runner /run/node-runner
 
 step "unregister one"
-since=$(date +%s)
+heard=$(listening)
 printf '%s\n' "$(token)" | "$nr" unregister example-two --token-stdin
 expect "unregister succeeds" eq "${PIPESTATUS[1]}" 0
 expect "its directory is gone" test ! -e "$runners/example-two"
 expect "its configuration is gone" test ! -e /etc/node-runner/runners/example-two.conf
-wait_for 90 "the other runner listens" listening_at_least "$since" 1
+wait_for 90 "the other runner listens" listening_since "$heard" 1
 expect "status lists one runner" eq "$("$nr" status | grep -c 'runner   ')" 1
 
 step "upgrade runs the setup again"
-since=$(date +%s)
+heard=$(listening)
 expect "upgrade succeeds" "$nr" upgrade
-wait_for 90 "the runner listens after the upgrade" listening_at_least "$since" 1
+wait_for 90 "the runner listens after the upgrade" listening_since "$heard" 1
 expect "node-runner check passes after the upgrade" "$nr" check
 expect "the history survived" test "$(wc -l <"$history")" -ge 2
 
