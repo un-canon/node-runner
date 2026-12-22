@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION=0.2.0
+readonly VERSION=0.2.1
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
 readonly UPKEEP=1
 
@@ -545,11 +545,12 @@ busy() {
 }
 
 # Waits until no job runs, unless --now was given
+# Waits for a running job to finish, unless --now; $1 says why, instead of the usual line
 wait_idle() {
   [[ ${OPT[now]-} == 1 ]] && return 0
   systemctl is-active --quiet "$UNIT" || return 0
   if busy; then
-    say "A job is running; waiting for it to finish (Ctrl+C to stop waiting, or pass --now to stop it)."
+    say "${1:-A job is running; waiting for it to finish (Ctrl+C to stop waiting, or pass --now to stop it).}"
     while busy; do sleep 10; done
   fi
 }
@@ -1276,10 +1277,15 @@ runuser -u $RUNNER_USER -- ./config.sh remove" | container_root || warn "GitHub 
 cmd_set() {
   preflight
   load_node
-  local restart=0 before_proxy=${NODE[PROXY]-} before_allow=${NODE[ALLOW]-}
+  local restart=0 before_proxy=${NODE[PROXY]-} before_allow=${NODE[ALLOW]-} before_memory=${NODE[MEMORY_GB]:-0}
   if [[ -n ${OPT[cpus]-}${OPT[cores]-}${OPT[cpu_list]-}${OPT[memory]-} ]]; then choose_limits; fi
   choose_network
   [[ ${NODE[PROXY]-} != "$before_proxy" || ${NODE[ALLOW]-} != "$before_allow" ]] && restart=1
+  # A job keeps the memory it started with: less of it could get the job killed, so that waits for the job to finish.
+  # Nothing is written before then, so Ctrl+C leaves everything as it was.
+  if ((NODE[MEMORY_GB] < before_memory)); then
+    wait_idle "A job is running; jobs get less memory once it finishes, so that it is not killed (Ctrl+C to stop waiting, or pass --now to apply it at once)."
+  fi
   save_node
   write_unit
   if systemctl is-active --quiet "$UNIT"; then
