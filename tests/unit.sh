@@ -289,6 +289,28 @@ eq "$(grep -c '^OnCalendar=daily$' <<<"$timer")" 1
 eq "$(grep -c '^RandomizedDelaySec=' <<<"$timer")" 1
 eq "$(grep -c '^Persistent=true$' <<<"$timer")" 1
 
+it "a planned change is described by what it changes"
+printf 'CPUS=8\nCPU_LIST=0-7\nMEMORY_GB=14\nPROXY=\nALLOW=\n' >"$tmp/now.conf"
+printf 'CPUS=8\nCPU_LIST=0-7\nMEMORY_GB=12\nPROXY=\nALLOW=\nSINCE=2026-12-22 09:40 UTC\n' >"$tmp/planned.conf"
+eq "$(planned_text "$tmp/now.conf" "$tmp/planned.conf")" 'memory 14 GB to 12 GB'
+printf 'CPUS=4\nCPU_LIST=4-7\nMEMORY_GB=14\nPROXY=http://192.0.2.1:3128\nALLOW=\n' >"$tmp/planned.conf"
+eq "$(planned_text "$tmp/now.conf" "$tmp/planned.conf")" 'CPUs 0-7 (8) to 4-7 (4), proxy none to http://192.0.2.1:3128'
+
+it "the limits a change touches are named; an unchanged node names none"
+declare -A NODE=([CPUS]=8 [CORES]='' [CPU_LIST]=0-7 [MEMORY_GB]=14 [PROXY]='' [ALLOW]='')
+declare -A saved=([CPUS]=8 [CORES]='' [CPU_LIST]=0-7 [MEMORY_GB]=14 [PROXY]='' [ALLOW]='')
+eq "$(changed_limits saved)" ''
+NODE[MEMORY_GB]=12 NODE[ALLOW]=192.0.2.5:3142
+eq "$(changed_limits saved)" 'MEMORY_GB ALLOW'
+
+it "the planned change's service runs before the container, also at boot, while a change waits"
+service=$(planned_service_text)
+eq "$(grep -c "^ExecStart=$BIN _apply-planned$" <<<"$service")" 1
+eq "$(grep -c "^ConditionPathExists=$PLANNED$" <<<"$service")" 1
+eq "$(grep -c "^Before=$UNIT$" <<<"$service")" 1
+eq "$(grep -c '^TimeoutStartSec=infinity$' <<<"$service")" 1
+eq "$(grep -c '^WantedBy=multi-user.target$' <<<"$service")" 1
+
 rm -rf "$tmp"
 printf '%s passed, %s failed\n' "$passed" "$failed"
 ((failed == 0))

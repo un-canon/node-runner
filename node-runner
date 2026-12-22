@@ -34,6 +34,9 @@ readonly RUNNER_LABEL=node-runner
 readonly RELEASES=${NODE_RUNNER_RELEASES:-https://github.com/un-canon/node-runner/releases/latest/download}
 # The daily automatic update (set --auto-update on): a timer and the service it starts
 readonly UPDATE_UNIT=node-runner-update
+# A change that waits for the running job to finish (set), and the service that makes it then
+readonly PLANNED=$CONF_DIR/planned.conf
+readonly PLANNED_UNIT=node-runner-planned
 # Held by the command that is changing the node (lock_node)
 readonly LOCK_FILE=/run/node-runner.lock
 # Inside the container: the start script and job hooks, the runner user, and where runners live
@@ -361,6 +364,28 @@ Persistent=true
 WantedBy=timers.target
 UNIT
 }
+# The service that makes a planned change once the running job has finished (set). It goes when the change is made or
+# called off; until then it also runs at boot, before the container starts, so the change is made then.
+planned_service_text() {
+  cat <<UNIT
+# Written by node-runner (https://github.com/un-canon/node-runner) for a change that waits for the running job;
+# call the change off with \`node-runner set --cancel\`.
+[Unit]
+Description=node-runner: change the node once its running job has finished
+Documentation=https://github.com/un-canon/node-runner
+ConditionPathExists=$PLANNED
+RequiresMountsFor=$STATE_DIR
+Before=$UNIT
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+ExecStart=$BIN _apply-planned
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
 
 # ---------------------------------------------------------------------------------------------------------------
 # Configuration (/etc/node-runner/node.conf and one file per registration in /etc/node-runner/runners/). Plain
@@ -579,7 +604,7 @@ wait_idle() {
   [[ ${OPT[now]-} == 1 ]] && return 0
   systemctl is-active --quiet "$UNIT" || return 0
   if busy; then
-    say "${1:-A job is running; waiting for it to finish (Ctrl+C to stop waiting, or pass --now to stop it).}"
+    say "A job is running; waiting for it to finish (Ctrl+C to stop waiting, or pass --now to stop it)."
     while busy; do sleep 10; done
   fi
 }
@@ -601,14 +626,14 @@ drain_node() {
   upkeep=$(sed -n 's/^UPKEEP=//p' "$CONF" 2>/dev/null)
   payload=$(payload_pid || true)
   if ((${upkeep:-0} < DRAIN_UPKEEP)) || [[ -z $payload ]]; then
-    wait_idle "$@"
+    wait_idle
     return 0
   fi
   local since
   since=$(date '+%Y-%m-%d %H:%M:%S')
   kill -USR1 "$payload"
   if busy; then
-    say "${1:-A job is running; the runner takes no new job and stops once it has finished (Ctrl+C to stop waiting, or pass --now to stop the job at once).}"
+    say "A job is running; the runner takes no new job and stops once it has finished (Ctrl+C to stop waiting, or pass --now to stop the job at once)."
   fi
   trap 'drain_cancel "$payload"' INT TERM HUP
   local idle=0
@@ -632,6 +657,110 @@ drain_cancel() {
   # the last runner may have stopped just now
   systemctl is-active --quiet "$UNIT" || systemctl start "$UNIT" || true
   die "stopped waiting; the runner takes jobs again"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# A planned change: set saves the node's new settings and leaves; the runner takes no new job, and once the running
+# job has finished the planned service (planned_service_text) makes the change and starts the runner again.
+
+# What a planned change changes, e.g. "memory 14 GB to 12 GB": planned_text NOW_FILE PLANNED_FILE ($CONF $PLANNED)
+planned_text() {
+  local -A now=() later=()
+  local k out=''
+  conf_read "$1" && for k in "${!CFG[@]}"; do now[$k]=${CFG[$k]}; done
+  conf_read "$2" && for k in "${!CFG[@]}"; do later[$k]=${CFG[$k]}; done
+  [[ ${now[CPU_LIST]-} == "${later[CPU_LIST]-}" ]] ||
+    out+=", CPUs ${now[CPU_LIST]-} (${now[CPUS]-}) to ${later[CPU_LIST]-} (${later[CPUS]-})"
+  [[ ${now[MEMORY_GB]-} == "${later[MEMORY_GB]-}" ]] || out+=", memory ${now[MEMORY_GB]-} GB to ${later[MEMORY_GB]-} GB"
+  [[ ${now[PROXY]-} == "${later[PROXY]-}" ]] || out+=", proxy ${now[PROXY]:-none} to ${later[PROXY]:-none}"
+  [[ ${now[ALLOW]-} == "${later[ALLOW]-}" ]] || out+=", allowed ${now[ALLOW]:-none} to ${later[ALLOW]:-none}"
+  printf '%s' "${out#, }"
+}
+# Saves NODE as the change to make once the running job has finished, and starts the service that makes it
+plan_change() {
+  local k
+  CFG=()
+  for k in "${!NODE[@]}"; do CFG[$k]=${NODE[$k]}; done
+  CFG[SINCE]=$(date '+%Y-%m-%d %H:%M %Z')
+  mkdir -p "$CONF_DIR"
+  conf_write "$PLANNED" "${NODE_KEYS[@]}" SINCE
+  planned_service_text >"/etc/systemd/system/$PLANNED_UNIT.service"
+  systemctl daemon-reload
+  systemctl enable --quiet "$PLANNED_UNIT.service"
+  systemctl start --no-block "$PLANNED_UNIT.service"
+}
+# Removes the planned change and its service; the service itself passes "self", as it must not stop itself
+remove_planned() {
+  rm -f "$PLANNED"
+  [[ -e /etc/systemd/system/$PLANNED_UNIT.service ]] || return 0
+  if [[ ${1-} == self ]]; then
+    systemctl disable --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
+  else
+    systemctl disable --now --quiet "$PLANNED_UNIT.service" 2>/dev/null || true
+  fi
+  rm -f "/etc/systemd/system/$PLANNED_UNIT.service"
+  systemctl daemon-reload
+}
+# Commands that change the node do not run while a change waits for the running job
+refuse_if_planned() {
+  [[ -f $PLANNED ]] || return 0
+  die "a change waits for the running job to finish ($(planned_text "$CONF" "$PLANNED")); the runner takes no new job until then. Let it finish, or call the change off: sudo node-runner set --cancel"
+}
+# set --cancel
+cancel_planned() {
+  [[ -f $PLANNED ]] || die "no change is waiting (see: sudo node-runner status)"
+  local what payload
+  what=$(planned_text "$CONF" "$PLANNED")
+  remove_planned
+  # runners still at their job go on taking jobs; those that stopped already start again
+  payload=$(payload_pid || true)
+  [[ -z $payload ]] || kill -USR2 "$payload" 2>/dev/null || true
+  if ! systemctl is-active --quiet "$UNIT" && systemctl is-enabled --quiet "$UNIT" 2>/dev/null; then start_node; fi
+  say "Called off: $what. The runner takes jobs again."
+}
+# The container is down: stopped, or waiting to start again after a failure (Restart=on-failure)
+node_down() {
+  local state sub
+  state=$(systemctl show "$UNIT" --property=ActiveState --value)
+  sub=$(systemctl show "$UNIT" --property=SubState --value)
+  [[ $state == inactive || $state == failed || $sub == auto-restart* ]]
+}
+# The planned service: stops the runners as a drain does (each after its job), then makes the change and starts the
+# runner again; a paused node stays paused. Making the change is idempotent, so a change cut short by a shutdown is
+# made again at the next boot.
+cmd_apply_planned() {
+  [[ -f $PLANNED ]] || return 0
+  preflight
+  local payload idle=0 k
+  # stopped: called off (set --cancel lets the runners take jobs again), or the machine shuts down
+  trap 'exit 143' TERM INT HUP
+  until node_down; do
+    # again and again: the container may start again meanwhile, and a new start script takes jobs until told
+    payload=$(payload_pid || true)
+    [[ -z $payload ]] || kill -USR1 "$payload" 2>/dev/null || true
+    sleep 2
+    # the runners stop within seconds of their job; should one not, stop the container as --now does
+    if busy; then idle=0; elif ((++idle >= 30)); then systemctl stop "$UNIT"; fi
+  done
+  trap - TERM INT HUP
+  lock_node
+  conf_read "$PLANNED" || return 0
+  local -A planned=()
+  for k in "${!CFG[@]}"; do planned[$k]=${CFG[$k]}; done
+  local what
+  what=$(planned_text "$CONF" "$PLANNED")
+  load_node
+  # should the change fail, the runner still starts again, as it was, and status shows the change as failed
+  trap 'systemctl is-enabled --quiet "$UNIT" && systemctl start --no-block "$UNIT"' EXIT
+  for k in CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW; do NODE[$k]=${planned[$k]-}; done
+  save_node
+  write_unit
+  refresh_env
+  remove_planned self
+  trap - EXIT
+  say "node-runner: made the planned change: $what"
+  # not start_node: at boot the container waits for this service to finish
+  if systemctl is-enabled --quiet "$UNIT"; then systemctl start --no-block "$UNIT" || true; fi
 }
 
 write_unit() {
@@ -1176,7 +1305,9 @@ Usage: sudo node-runner COMMAND [OPTIONS]
 
   install     set the machine up and register the first runner
   register    register this node with another repository (or organization)
-  set         change what jobs may use: --cpus, --cores, --cpu-list, --memory, --proxy, --allow; --auto-update
+  set         change what jobs may use: --cpus, --cores, --cpu-list, --memory, --proxy, --allow; --auto-update.
+              What would cut a running job short (less memory, a new proxy or allow list) waits for it; so does
+              anything with --after-job. The runner takes no new job meanwhile. set --cancel calls such a change off
   status      what the node is doing, its limits and its runners
   check       test the isolation from inside the container (no root, no host files, internet only)
   logs        the runners' output (journalctl options pass through)
@@ -1223,7 +1354,7 @@ parse_options() {
   while (($#)); do
     case $1 in
       -y) OPT[yes]=1 ;;
-      --yes | --now | --token-stdin | --auto)
+      --yes | --now | --token-stdin | --auto | --after-job | --cancel)
         key=${1#--}
         OPT[${key//-/_}]=1
         ;;
@@ -1461,6 +1592,7 @@ self_path() { realpath "${BASH_SOURCE[0]}"; }
 cmd_register() {
   preflight
   load_node
+  refuse_if_planned
   choose_registration
   [[ ! -f $RUNNERS_DIR/$REG_INST.conf ]] || die "already registered with $REG_URL (as $REG_INST); to start over: sudo node-runner unregister $REG_INST"
   local token
@@ -1479,6 +1611,7 @@ cmd_register() {
 cmd_unregister() {
   preflight
   load_node
+  refuse_if_planned
   local inst=${POSITIONAL[0]-}
   [[ -n $inst && -f $RUNNERS_DIR/$inst.conf ]] || die "unregister NAME, one of: $(instances | tr '\n' ' ')"
   conf_read "$RUNNERS_DIR/$inst.conf"
@@ -1503,16 +1636,43 @@ runuser -u $RUNNER_USER -- ./config.sh remove" | container_root || warn "GitHub 
 cmd_set() {
   preflight
   load_node
-  local restart=0 before_proxy=${NODE[PROXY]-} before_allow=${NODE[ALLOW]-} before_memory=${NODE[MEMORY_GB]:-0} active=0
+  if [[ ${OPT[cancel]-} == 1 ]]; then
+    cancel_planned
+    return
+  fi
+  refuse_if_planned
+  local restart=0 before_memory=${NODE[MEMORY_GB]:-0} k reason=''
+  local -A before=()
+  for k in CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW; do before[$k]=${NODE[$k]-}; done
   if [[ -n ${OPT[cpus]-}${OPT[cores]-}${OPT[cpu_list]-}${OPT[memory]-} ]]; then choose_limits; fi
   choose_network
-  [[ ${NODE[PROXY]-} != "$before_proxy" || ${NODE[ALLOW]-} != "$before_allow" ]] && restart=1
-  systemctl is-active --quiet "$UNIT" && active=1
-  # A job keeps the memory it started with: less of it could get the job killed, so the runner finishes that job,
-  # takes no other, and starts again with the new limit. Nothing is written before then, so Ctrl+C leaves everything
-  # as it was.
-  if ((NODE[MEMORY_GB] < before_memory)) && ((active)) && busy; then
-    drain_node "A job is running; jobs get less memory once it finishes, so that it is not killed. The runner takes no other job meanwhile (Ctrl+C to stop waiting, or pass --now to apply it at once)."
+  [[ ${NODE[PROXY]-} != "${before[PROXY]}" || ${NODE[ALLOW]-} != "${before[ALLOW]}" ]] && restart=1
+  # What would cut a running job short waits for it to finish: less memory could get it killed, and a new proxy or
+  # allow list restarts the container. With --after-job any change waits. The runner takes no new job meanwhile; the
+  # planned service (planned_service_text) makes the change once the job is done.
+  [[ ${OPT[now]-} != 1 || ${OPT[after_job]-} != 1 ]] || die "--now and --after-job: choose one"
+  local running=0
+  [[ ${OPT[now]-} != 1 ]] && systemctl is-active --quiet "$UNIT" && busy && running=1
+  if ((running)); then
+    if ((NODE[MEMORY_GB] < before_memory)); then
+      reason='less memory could get it killed, so '
+    elif ((restart)); then
+      reason='the container restarts for a new proxy or allow list, so '
+    fi
+  elif [[ ${OPT[after_job]-} == 1 ]]; then
+    say "No job is running, so the change is made now."
+  fi
+  if ((running)) && [[ -n $reason || (${OPT[after_job]-} == 1 && -n $(changed_limits before)) ]]; then
+    ((NODE[UPKEEP] >= DRAIN_UPKEEP)) || die "the container's setup is too old to wait for a job: run sudo node-runner upgrade first (or pass --now)"
+    plan_change
+    # meanwhile the node keeps its limits; --auto-update applies at once
+    for k in "${!before[@]}"; do NODE[$k]=${before[$k]}; done
+    save_node
+    write_update_units
+    say "A job is running; ${reason}this waits for it to finish: $(planned_text "$CONF" "$PLANNED"). The runner takes no new job meanwhile, and starts again with the change once the job is done${reason:+ (pass --now to make it at once)}."
+    say "See it in: sudo node-runner status. Call it off: sudo node-runner set --cancel"
+    auto_update_said
+    return
   fi
   save_node
   write_unit
@@ -1524,19 +1684,25 @@ cmd_set() {
       refresh_env
       start_node
     fi
-  elif ((active)); then
-    # stopped above, after its job
-    ((restart == 0)) || refresh_env
-    start_node
   elif ((restart)); then
     refresh_env
   fi
   say "Jobs may use $(limits_text)${NODE[PROXY]:+; proxy ${NODE[PROXY]}}${NODE[ALLOW]:+; allowed ${NODE[ALLOW]}}."
+  auto_update_said
+}
+auto_update_said() {
   if [[ ${OPT[auto_update]-} == on ]]; then
     say "Automatic updates: on. Each new release of node-runner is installed, as root, within a day (see the README)."
   elif [[ ${OPT[auto_update]-} == off ]]; then
     say "Automatic updates: off. Update with: sudo node-runner update"
   fi
+}
+# The limits and network settings that differ from those saved in the named array (CPUS, ..., ALLOW), if any
+changed_limits() {
+  local -n changed_limits_was=$1
+  local k out=''
+  for k in CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW; do [[ ${NODE[$k]-} == "${changed_limits_was[$k]-}" ]] || out+=" $k"; done
+  printf '%s' "${out# }"
 }
 
 # Rewrites each runner's .env (proxy, hooks); the container must be stopped
@@ -1550,6 +1716,7 @@ refresh_env() {
 cmd_upgrade() {
   preflight
   load_node
+  refuse_if_planned
   local self running=0
   self=$(self_path)
   if ! cmp -s "$self" "$BIN"; then install -m 755 "$self" "$BIN"; fi
@@ -1580,6 +1747,11 @@ cmd_update() {
   preflight
   load_node
   [[ ${OPT[auto]-} != 1 || ${NODE[AUTO_UPDATE]-} == on ]] || return 0
+  if [[ -f $PLANNED && ${OPT[auto]-} == 1 ]]; then
+    say "A change waits for the running job to finish; the update runs at the next look."
+    return 0
+  fi
+  refuse_if_planned
   [[ -f $UNIT_FILE ]] || die "the install stopped part way; run the install command again first"
   command -v curl >/dev/null || die "curl is needed to download the update (sudo apt-get install curl)"
   local tmp current new sum got
@@ -1629,6 +1801,7 @@ fetch() {
 
 cmd_pause() {
   preflight
+  refuse_if_planned
   drain_node
   systemctl disable --now --quiet "$UNIT"
   say "Paused: the runner takes no jobs, also after a reboot. Resume with: sudo node-runner resume"
@@ -1637,6 +1810,7 @@ cmd_pause() {
 cmd_resume() {
   preflight
   load_node
+  refuse_if_planned
   start_node
 }
 
@@ -1661,6 +1835,19 @@ cmd_status() {
   fi
   say "${BOLD}node-runner $VERSION${RESET} (container upkeep ${NODE[UPKEEP]}/$UPKEEP)"
   say "  state    $state"
+  if [[ -f $PLANNED ]]; then
+    local since planned_state
+    conf_read "$PLANNED"
+    since=${CFG[SINCE]-}
+    say "  planned  $(planned_text "$CONF" "$PLANNED"), once the running job has finished${since:+ (asked $since)}; no new job meanwhile"
+    say "           call it off: sudo node-runner set --cancel"
+    planned_state=$(systemctl show "$PLANNED_UNIT.service" --property=ActiveState --value 2>/dev/null || true)
+    case $planned_state in
+      active | activating) ;;
+      failed) warn "the planned change could not be made: sudo journalctl -u $PLANNED_UNIT; it is tried again at the next boot" ;;
+      *) warn "nothing is making the planned change (its service is stopped): sudo systemctl start $PLANNED_UNIT" ;;
+    esac
+  fi
   say "  limits   $(limits_text)"
   [[ -n ${NODE[PROXY]-} ]] && say "  proxy    ${NODE[PROXY]}"
   [[ -n ${NODE[ALLOW]-} ]] && say "  allowed  ${NODE[ALLOW]}"
@@ -1779,6 +1966,8 @@ cmd_uninstall() {
     ask answer "Remove the runner, its container and caches ($STATE_DIR)? Type yes" ''
     [[ $answer == yes ]] || die "nothing removed"
   fi
+  # a change that waits for the running job is dropped; the drain below waits for the job all the same
+  remove_planned
   drain_node
   systemctl disable --now --quiet "$UNIT" 2>/dev/null || true
   detach_network
@@ -1786,7 +1975,8 @@ cmd_uninstall() {
   write_update_units
   rm -f "$UNIT_FILE"
   rm -rf "/etc/systemd/system/$UNIT.d" "/etc/systemd/system.control/$UNIT.d" "/run/systemd/system.control/$UNIT.d" \
-    "/etc/systemd/system/$UPDATE_UNIT.service.d" "/etc/systemd/system/$UPDATE_UNIT.timer.d"
+    "/etc/systemd/system/$UPDATE_UNIT.service.d" "/etc/systemd/system/$UPDATE_UNIT.timer.d" \
+    "/etc/systemd/system/$PLANNED_UNIT.service.d"
   systemctl daemon-reload
   systemctl reset-failed "$UNIT" 2>/dev/null || true
   rm -rf --one-file-system "$STATE_DIR"
@@ -1865,6 +2055,7 @@ main() {
     uninstall) cmd_uninstall ;;
     _attach) cmd_attach ;;
     _detach) detach_network ;;
+    _apply-planned) cmd_apply_planned ;;
     version | --version) say "node-runner $VERSION" ;;
     help | -h | --help) usage ;;
     *) die "unknown command: $cmd (see node-runner --help)" ;;

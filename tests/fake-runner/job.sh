@@ -22,6 +22,7 @@ in_step() {
   wait "$child"
   child=''
 }
+echo "fake runner: job started, memory.max $(cat /sys/fs/cgroup/memory.max 2>/dev/null)"
 "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
 in_step sleep "$2"
 in_step timeout 2 sh -c 'while :; do :; done'
