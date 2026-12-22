@@ -1,7 +1,8 @@
 name: release
 # Publishing a release on GitHub's release page (which makes the tag) or pushing a tag: either way the release gets
-# the script and its checksum, and is created when only the tag exists. A release made on the page starts this twice
-# (tag and release); the runs take turns and give the same result.
+# the script and its checksum file, and is created when only the tag exists. A release made on the page starts this
+# twice (tag and release); the runs take turns and give the same result. Nodes with automatic updates on download
+# both files from the latest release (ADR-0004), so a release must carry both.
 on:
   push:
     tags: ['v*']
@@ -25,9 +26,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha=$(sha256sum node-runner | cut -c1-64)
+          sha256sum node-runner >node-runner.sha256
+          sha=$(cut -c1-64 node-runner.sha256)
           cat >notes.md <<NOTES
-          Install or upgrade on Ubuntu 24.04 or later:
+          Install on Ubuntu 24.04 or later:
 
           \`\`\`sh
           curl -fsSLO https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/node-runner
@@ -35,12 +37,15 @@ jobs:
           sudo bash node-runner install --url https://github.com/OWNER/REPO
           \`\`\`
 
+          A node that has it already: \`sudo node-runner update\` (from 0.2.0 on; before that, download this file and run
+          \`sudo bash node-runner upgrade\`). Nodes with \`--auto-update on\` install it by themselves within a day.
+
           SHA-256 of \`node-runner\`: \`$sha\`. See the README for the options and what jobs can and cannot do.
           NOTES
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            # published from GitHub's release page, which made the tag: add the script and these notes to it
-            gh release upload "$GITHUB_REF_NAME" node-runner --clobber
+            # published from GitHub's release page, which made the tag: add the files and these notes to it
+            gh release upload "$GITHUB_REF_NAME" node-runner node-runner.sha256 --clobber
             gh release edit "$GITHUB_REF_NAME" --title "node-runner $GITHUB_REF_NAME" --notes-file notes.md
           else
-            gh release create "$GITHUB_REF_NAME" node-runner --title "node-runner $GITHUB_REF_NAME" --notes-file notes.md
+            gh release create "$GITHUB_REF_NAME" node-runner node-runner.sha256 --title "node-runner $GITHUB_REF_NAME" --notes-file notes.md
           fi

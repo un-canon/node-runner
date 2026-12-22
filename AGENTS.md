@@ -10,6 +10,7 @@ runs as root on machines belonging to other people, so every change is a securit
 | Before any change | `LESSONS.md` (mistakes not to repeat); the hard rules below |
 | Isolation, network rules, limits, the container | `docs/adr/0002-container-per-node.md` |
 | Registration, tokens, removal | `docs/adr/0003-registration-token.md` |
+| Updates, automatic updates, releases | `docs/adr/0004-automatic-updates.md`, `.github/workflows/release.yml` |
 | A technical trade-off | write the ADR first (`docs/adr/NNNN-title.md`: Status / Context / Decision / Consequences) |
 | Tests | `tests/unit.sh` (pure helpers), `tests/e2e.sh` (a real install on a throwaway Ubuntu 24.04 machine) |
 

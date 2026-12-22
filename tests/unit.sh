@@ -218,6 +218,68 @@ ok bash -n <(start_script)
 ok sh -n <(job_started_hook)
 ok sh -n <(job_completed_hook)
 
+it "a newer version has a higher major, minor or patch number, compared as numbers"
+ok version_newer 0.2.0 0.1.0
+ok version_newer 0.10.0 0.9.1
+ok version_newer 1.0.0 0.99.99
+ok version_newer 0.1.10 0.1.9
+no version_newer 0.1.0 0.1.0
+no version_newer 0.1.0 0.2.0
+no version_newer 0.9.1 0.10.0
+no version_newer '' 0.1.0
+no version_newer 0.2.0 ''
+no version_newer 0.2 0.1.0
+no version_newer 0.3.0-rc1 0.2.0
+no version_newer '0.3.0;reboot' 0.2.0
+
+it "a script's version and container upkeep are read from the file without running it"
+printf '#!/usr/bin/env bash\ntouch %s/ran\nreadonly VERSION=1.20.3\nreadonly UPKEEP=7\n' "$tmp" >"$tmp/nr"
+eq "$(script_version "$tmp/nr")" 1.20.3
+eq "$(script_upkeep "$tmp/nr")" 7
+no test -e "$tmp/ran"
+printf 'readonly VERSION=$(reboot)\nreadonly UPKEEP=1; reboot\n' >"$tmp/odd"
+eq "$(script_version "$tmp/odd")" ''
+eq "$(script_upkeep "$tmp/odd")" ''
+eq "$(script_version "$tmp/missing")" ''
+eq "$(script_version "$here/../node-runner")" "$VERSION"
+eq "$(script_upkeep "$here/../node-runner")" "$UPKEEP"
+
+it "the update options: --auto is a flag, --auto-update takes on or off and nothing else"
+eq "$(
+  parse_options update --auto
+  printf '%s' "${OPT[auto]-}"
+)" 1
+eq "$(
+  parse_options set --auto-update=off
+  printf '%s' "${OPT[auto_update]-}"
+)" off
+auto_update_from() {
+  OPT=([auto_update]=$1)
+  NODE=([AUTO_UPDATE]=unchanged)
+  choose_network
+  printf '%s' "${NODE[AUTO_UPDATE]}"
+}
+eq "$(auto_update_from on)" on
+eq "$(auto_update_from off)" off
+(auto_update_from maybe) >/dev/null 2>&1
+eq "$?" 1
+eq "$(
+  OPT=()
+  NODE=([AUTO_UPDATE]=on)
+  choose_network
+  printf '%s' "${NODE[AUTO_UPDATE]}"
+)" on
+
+it "the daily update runs node-runner update --auto at a random time, and catches up after the machine was off"
+service=$(update_service_text)
+eq "$(grep -c "^ExecStart=$BIN update --auto$" <<<"$service")" 1
+eq "$(grep -c '^Type=oneshot$' <<<"$service")" 1
+eq "$(grep -c "^ConditionPathExists=$CONF$" <<<"$service")" 1
+timer=$(update_timer_text)
+eq "$(grep -c '^OnCalendar=daily$' <<<"$timer")" 1
+eq "$(grep -c '^RandomizedDelaySec=' <<<"$timer")" 1
+eq "$(grep -c '^Persistent=true$' <<<"$timer")" 1
+
 rm -rf "$tmp"
 printf '%s passed, %s failed\n' "$passed" "$failed"
 ((failed == 0))

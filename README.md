@@ -12,7 +12,9 @@ It is one bash script. Read it before you run it as root: [`node-runner`](node-r
 On Ubuntu 24.04 or later (x86_64 or arm64; a physical machine or a full virtual machine, not an LXC container):
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/un-canon/node-runner/v0.1.0/node-runner
+curl -fsSLO https://github.com/un-canon/node-runner/releases/latest/download/node-runner
+curl -fsSLO https://github.com/un-canon/node-runner/releases/latest/download/node-runner.sha256
+sha256sum -c node-runner.sha256
 sudo bash node-runner install --url https://github.com/OWNER/REPO --labels heavy --cpus 8 --memory 16
 ```
 
@@ -23,7 +25,8 @@ from an admin of the repository: *Settings > Actions > Runners > New self-hosted
 
 The first install takes a few minutes: it builds the container's Ubuntu from your machine's own apt mirror and
 installs what CI jobs usually need (compilers, Java, Playwright's browser libraries and fonts, NSIS and LLVM for
-Windows cross builds). At the end it checks the isolation from inside the container and prints the result.
+Windows cross builds). At the end it checks the isolation from inside the container and prints the result. If it
+stops part way (a lost connection, Ctrl+C), run the same command again: it picks up where it stopped.
 
 Workflows then pick the runner by its labels:
 
@@ -55,6 +58,7 @@ sudo node-runner pause               # take no jobs, also after a reboot (waits 
 sudo node-runner resume
 sudo node-runner logs -f             # the runners' output
 sudo node-runner shell               # a shell inside the container, as jobs run
+sudo node-runner update              # install the latest release of node-runner, if it is newer
 sudo node-runner uninstall           # remove the runner, the container and the service
 ```
 
@@ -71,6 +75,27 @@ such as a package cache, are opened one by one with `--allow 192.168.1.20:3142`.
 **Stopping it.** `pause`, or shut the machine down. GitHub sends no jobs to an offline runner; jobs that ask only for
 its labels wait until it is back. The repository's admins can also delete the runner in the repository's settings,
 which cuts it off at once.
+
+## Updates
+
+`sudo node-runner update` downloads the latest release and installs it if it is newer than the machine's, then
+updates the container with it (`upgrade`). It waits for a running job to finish, and a paused node stays paused. It
+changes nothing when the machine already has the latest release, and never installs an older one.
+
+`sudo node-runner set --auto-update on` (or `install ... --auto-update on`) makes the machine do this by itself once
+a day, at a random time in the first hours after midnight, catching up after it was switched off;
+`set --auto-update off` stops it. It is off unless the owner turns it on, because of what it means: whoever can
+publish releases of this repository can then run code as root on the machine, without the owner looking first. The
+download must match the checksum published with it, which catches a damaged download but not a bad release. Turn it
+on only if you trust this repository's maintainers as much as the script you installed
+([ADR-0004](docs/adr/0004-automatic-updates.md)).
+
+The version before an update stays as `/usr/local/sbin/node-runner.previous`. To go back to it:
+
+```sh
+sudo node-runner set --auto-update off
+sudo node-runner.previous upgrade
+```
 
 ## For the repository's admin
 
@@ -91,8 +116,10 @@ before connecting it to the network with pasta, a userspace network stack, so no
 firewall or bridges changes and no port is opened. The CPU and memory limits are the service's `AllowedCPUs` and
 `MemoryMax`. Details and the reasons: [ADR-0002](docs/adr/0002-container-per-node.md).
 
-Files on the machine: `/usr/local/sbin/node-runner`, `/etc/node-runner/` (settings, nothing secret),
-`/var/lib/node-runner/` (the container, its caches and job history), `/etc/systemd/system/node-runner.service`.
+Files on the machine: `/usr/local/sbin/node-runner` (and `node-runner.previous` after an update),
+`/etc/node-runner/` (settings, nothing secret), `/var/lib/node-runner/` (the container, its caches and job history),
+`/etc/systemd/system/node-runner.service`, and with automatic updates `node-runner-update.timer` and
+`node-runner-update.service` beside it.
 
 ## Development
 
@@ -103,7 +130,11 @@ mise run test:e2e  # a real install on THIS machine (root, Ubuntu 24.04): use a 
 ```
 
 CI runs all three; the end-to-end test installs node-runner on GitHub's Ubuntu 24.04 runners with a stand-in for the
-GitHub runner and checks isolation, limits, restarts, pause, a proxy, a second registration, upgrade and uninstall.
+GitHub runner and checks an install that stops part way, isolation, limits, restarts, pause, a proxy, a second
+registration, upgrade, updates from stand-in releases and uninstall.
+
+Releases: bump `VERSION` in the script, merge, then publish a release named `vX.Y.Z` on GitHub's release page (or
+push the tag); the `release` workflow attaches `node-runner` and `node-runner.sha256`, which `update` downloads.
 Rules for contributors (people and agents): [AGENTS.md](AGENTS.md).
 
 ## License

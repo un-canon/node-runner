@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION=0.1.0
+readonly VERSION=0.2.0
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
 readonly UPKEEP=1
 
@@ -26,6 +26,12 @@ readonly RUN_DIR=/run/node-runner
 # The container's network namespace, bind-mounted here while the container runs (cmd_attach)
 readonly NETNS_FILE=$RUN_DIR/netns
 readonly BIN=/usr/local/sbin/node-runner
+# Where `update` finds the latest release: its node-runner and node-runner.sha256
+readonly RELEASES=${NODE_RUNNER_RELEASES:-https://github.com/un-canon/node-runner/releases/latest/download}
+# The daily automatic update (set --auto-update on): a timer and the service it starts
+readonly UPDATE_UNIT=node-runner-update
+# Held by the command that is changing the node (lock_node)
+readonly LOCK_FILE=/run/node-runner.lock
 # Inside the container: the start script and job hooks, the runner user, and where runners live
 readonly LIB=/usr/local/lib/node-runner
 readonly RUNNER_USER=runner
@@ -293,6 +299,52 @@ mirror_url() {
 # Gigabytes as bytes
 gb_bytes() { printf '%s\n' $(($1 * 1024 * 1024 * 1024)); }
 
+# Whether version $1 is newer than version $2 (MAJOR.MINOR.PATCH; 0.10.0 is newer than 0.9.1)
+version_newer() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $1 != "$2" ]] || return 1
+  [[ $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1) == "$1" ]]
+}
+
+# The version and the container upkeep a node-runner script file declares, read without running it; nothing if it
+# declares none
+script_version() { sed -n 's/^readonly VERSION=\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
+script_upkeep() { sed -n 's/^readonly UPKEEP=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
+
+# The units of the daily automatic update
+update_service_text() {
+  cat <<UNIT
+# Written by node-runner (https://github.com/un-canon/node-runner); turn it off with \`node-runner set --auto-update off\`.
+[Unit]
+Description=node-runner: install a newer release of node-runner
+Documentation=https://github.com/un-canon/node-runner
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=$CONF
+
+[Service]
+Type=oneshot
+# it waits for a running job to finish before it restarts the container
+TimeoutStartSec=8h
+ExecStart=$BIN update --auto
+UNIT
+}
+update_timer_text() {
+  cat <<UNIT
+# Written by node-runner (https://github.com/un-canon/node-runner); turn it off with \`node-runner set --auto-update off\`.
+[Unit]
+Description=node-runner: look for a newer release of node-runner once a day
+Documentation=https://github.com/un-canon/node-runner
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=4h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+
 # ---------------------------------------------------------------------------------------------------------------
 # Configuration (/etc/node-runner/node.conf and one file per registration in /etc/node-runner/runners/). Plain
 # KEY=VALUE lines, read without evaluating them. Nothing secret is ever written here.
@@ -318,7 +370,7 @@ conf_write() {
   mv "$tmp" "$file"
 }
 
-readonly NODE_KEYS=(CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW MIRROR SECURITY_MIRROR PACKAGES EXTRA_PACKAGES UPKEEP INSTALLED)
+readonly NODE_KEYS=(CPUS CORES CPU_LIST MEMORY_GB PROXY ALLOW MIRROR SECURITY_MIRROR PACKAGES EXTRA_PACKAGES AUTO_UPDATE UPKEEP INSTALLED)
 readonly RUNNER_KEYS=(URL NAME LABELS GROUP REGISTERED)
 
 load_node() {
@@ -414,7 +466,7 @@ own_addresses() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
-# Prompts (read from the terminal, so `curl ... | sudo bash` works too)
+# Prompts (read from the terminal, not from standard input)
 
 TTY=''
 open_tty() {
@@ -557,6 +609,22 @@ MemorySwapMax=0
 WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
+  write_update_units
+}
+
+# Writes and starts the daily update's timer when automatic updates are on; removes it when they are off
+write_update_units() {
+  local service=/etc/systemd/system/$UPDATE_UNIT.service timer=/etc/systemd/system/$UPDATE_UNIT.timer
+  if [[ ${NODE[AUTO_UPDATE]-} == on ]]; then
+    update_service_text >"$service"
+    update_timer_text >"$timer"
+    systemctl daemon-reload
+    systemctl enable --now --quiet "$UPDATE_UNIT.timer"
+  elif [[ -e $service || -e $timer ]]; then
+    systemctl disable --now --quiet "$UPDATE_UNIT.timer" 2>/dev/null || true
+    rm -f "$service" "$timer"
+    systemctl daemon-reload
+  fi
 }
 
 # Applies the limits to the running container: systemd's for the unit, and a copy in the container's own cgroup so
@@ -882,12 +950,13 @@ Usage: sudo node-runner COMMAND [OPTIONS]
 
   install     set the machine up and register the first runner
   register    register this node with another repository (or organization)
-  set         change what jobs may use: --cpus, --cores, --cpu-list, --memory, --proxy, --allow
+  set         change what jobs may use: --cpus, --cores, --cpu-list, --memory, --proxy, --allow; --auto-update
   status      what the node is doing, its limits and its runners
   check       test the isolation from inside the container (no root, no host files, internet only)
   logs        the runners' output (journalctl options pass through)
   shell       a shell in the container as the runner user, as jobs run (shell -c 'nproc')
   pause       stop taking jobs, also after a reboot      resume   take jobs again
+  update      install the latest release of node-runner if it is newer, then upgrade the container with it
   upgrade     update the container's packages and setup (run a newer node-runner to update it)
   unregister  remove one registration: unregister NAME
   uninstall   remove the container, its caches and the service
@@ -912,6 +981,7 @@ Options for install and set:
   --mirror URL         Ubuntu mirror for the container (default: this machine's)
   --packages ci|base   ci (default) adds compilers, Java, Playwright's libraries and Windows cross tools
   --extra-packages "a b"  more Ubuntu packages for the container
+  --auto-update on|off  install newer releases of node-runner by itself, once a day (default off; see the README)
 
 General: --yes (no questions; defaults), --now (do not wait for a running job to finish)
 Documentation: https://github.com/un-canon/node-runner
@@ -927,11 +997,11 @@ parse_options() {
   while (($#)); do
     case $1 in
       -y) OPT[yes]=1 ;;
-      --yes | --now | --token-stdin)
+      --yes | --now | --token-stdin | --auto)
         key=${1#--}
         OPT[${key//-/_}]=1
         ;;
-      --url | --labels | --name | --group | --runner-tarball | --cpus | --cores | --cpu-list | --memory | --proxy | --allow | --mirror | --packages | --extra-packages)
+      --url | --labels | --name | --group | --runner-tarball | --cpus | --cores | --cpu-list | --memory | --proxy | --allow | --mirror | --packages | --extra-packages | --auto-update)
         key=${1#--}
         (($# >= 2)) || die "$1 needs a value"
         OPT[${key//-/_}]=$2
@@ -1006,6 +1076,10 @@ choose_limits() {
 
 # Validates --proxy and --allow into NODE
 choose_network() {
+  if [[ -n ${OPT[auto_update]-} ]]; then
+    [[ ${OPT[auto_update]} =~ ^(on|off)$ ]] || die "--auto-update: on or off"
+    NODE[AUTO_UPDATE]=${OPT[auto_update]}
+  fi
   if [[ -n ${OPT[proxy]-} ]]; then
     if [[ ${OPT[proxy]} == none ]]; then
       NODE[PROXY]=''
@@ -1071,7 +1145,10 @@ do_register() {
 
 cmd_install() {
   preflight
-  [[ ! -f $CONF ]] || die "node-runner is already installed here. Use: node-runner status | register | set | upgrade | uninstall"
+  if [[ -f $CONF ]]; then
+    [[ -z $(instances) ]] || die "node-runner is already installed here. Use: node-runner status | register | set | upgrade | uninstall"
+    note "An earlier install stopped before it registered a runner; this one picks up where it stopped."
+  fi
   declare -gA NODE=()
   say "${BOLD}node-runner $VERSION${RESET}: a GitHub Actions runner in its own Ubuntu container."
   note "Jobs run as an unprivileged user, see none of this machine's files and reach only the public internet."
@@ -1108,6 +1185,7 @@ cmd_install() {
   [[ ${NODE[EXTRA_PACKAGES]} =~ ^[a-z0-9.+:\ -]*$ ]] || die "--extra-packages: Ubuntu package names separated by spaces"
   NODE[PROXY]=${NODE[PROXY]-}
   NODE[ALLOW]=${NODE[ALLOW]-}
+  NODE[AUTO_UPDATE]=${NODE[AUTO_UPDATE]-off}
   NODE[UPKEEP]=0
   NODE[INSTALLED]=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -1141,6 +1219,11 @@ summary() {
   say "  Change that:         sudo node-runner set --cpus N --memory GB"
   say "  See what it does:    sudo node-runner status"
   say "  Stop taking jobs:    sudo node-runner pause      (and resume)"
+  if [[ ${NODE[AUTO_UPDATE]-} == on ]]; then
+    say "  Updates:             automatic, daily (sudo node-runner set --auto-update off)"
+  else
+    say "  Update it:           sudo node-runner update     (daily by itself: set --auto-update on)"
+  fi
   say "  Remove everything:   sudo node-runner uninstall"
   say "Workflows send jobs here with runs-on: [self-hosted${REG_LABELS:+, ${REG_LABELS//,/, }}]."
 }
@@ -1211,6 +1294,11 @@ cmd_set() {
     refresh_env
   fi
   say "Jobs may use $(limits_text)${NODE[PROXY]:+; proxy ${NODE[PROXY]}}${NODE[ALLOW]:+; allowed ${NODE[ALLOW]}}."
+  if [[ ${OPT[auto_update]-} == on ]]; then
+    say "Automatic updates: on. Each new release of node-runner is installed, as root, within a day (see the README)."
+  elif [[ ${OPT[auto_update]-} == off ]]; then
+    say "Automatic updates: off. Update with: sudo node-runner update"
+  fi
 }
 
 # Rewrites each runner's .env (proxy, hooks); the container must be stopped
@@ -1224,18 +1312,81 @@ refresh_env() {
 cmd_upgrade() {
   preflight
   load_node
-  local self
+  local self running=0
   self=$(self_path)
   if ! cmp -s "$self" "$BIN"; then install -m 755 "$self" "$BIN"; fi
+  # a paused node stays paused
+  [[ -n $(instances) ]] && systemctl is-enabled --quiet "$UNIT" 2>/dev/null && running=1
   wait_idle
   systemctl stop "$UNIT" 2>/dev/null || true
   step "Updating the container (upkeep $UPKEEP)"
-  setup_script | container_root || die "the update failed; the runner stays stopped until it succeeds (run upgrade again)"
+  if ! setup_script | container_root; then
+    ((running == 0)) || start_node
+    die "updating the container failed (see above); the runner goes on with its previous setup. Run sudo node-runner upgrade again"
+  fi
   refresh_env
   NODE[UPKEEP]=$UPKEEP
   save_node
   write_unit
-  if [[ -n $(instances) ]]; then start_node; fi
+  if ((running)); then
+    start_node
+  elif [[ -n $(instances) ]]; then
+    say "The node stays paused. Resume it with: sudo node-runner resume"
+  fi
+}
+
+# Installs the latest release of node-runner when it is newer than this machine's, then upgrades the container with it.
+# The download must match the release's checksum; an older or equal release changes nothing. The timer runs this with
+# --auto, which does nothing unless automatic updates are on.
+cmd_update() {
+  preflight
+  load_node
+  [[ ${OPT[auto]-} != 1 || ${NODE[AUTO_UPDATE]-} == on ]] || return 0
+  [[ -f $UNIT_FILE ]] || die "the install stopped part way; run the install command again first"
+  command -v curl >/dev/null || die "curl is needed to download the update (sudo apt-get install curl)"
+  local tmp current new sum got
+  current=$(script_version "$BIN")
+  current=${current:-0.0.0}
+  tmp=$(mktemp -d)
+  if ! fetch "$RELEASES/node-runner" "$tmp/node-runner" || ! fetch "$RELEASES/node-runner.sha256" "$tmp/node-runner.sha256"; then
+    rm -rf "$tmp"
+    die "could not download the latest release from $RELEASES"
+  fi
+  sum=$(cut -c1-64 "$tmp/node-runner.sha256")
+  got=$(sha256sum <"$tmp/node-runner" | cut -c1-64)
+  new=$(script_version "$tmp/node-runner")
+  if [[ ! $sum =~ ^[0-9a-f]{64}$ || $got != "$sum" ]] || [[ -z $new ]] || ! bash -n "$tmp/node-runner" 2>/dev/null; then
+    rm -rf "$tmp"
+    die "the download does not match its release's checksum, or is not node-runner; nothing was changed"
+  fi
+  if ! version_newer "$new" "$current"; then
+    rm -rf "$tmp"
+    local want
+    want=$(script_upkeep "$BIN")
+    if [[ -n $want ]] && ((${NODE[UPKEEP]:-0} < want)); then
+      say "node-runner $current is the latest release; its update of the container did not finish, so it runs again."
+      exec "$BIN" upgrade
+    fi
+    say "node-runner $current is up to date (the latest release is $new)."
+    return 0
+  fi
+  step "Updating node-runner $current to $new"
+  install -m 755 "$tmp/node-runner" "$BIN.new"
+  rm -rf "$tmp"
+  if [[ $("$BIN.new" version 2>/dev/null) != "node-runner $new" ]]; then
+    rm -f "$BIN.new"
+    die "node-runner $new does not run on this machine; nothing was changed"
+  fi
+  [[ ! -f $BIN ]] || install -m 755 "$BIN" "$BIN.previous"
+  mv -f "$BIN.new" "$BIN"
+  exec "$BIN" upgrade
+}
+
+# Downloads URL $1 to the file $2, through the node's proxy when it has one
+fetch() {
+  local args=(-fsSL --retry 3 --max-time 300 -o "$2")
+  [[ -z ${NODE[PROXY]-} ]] || args+=(--proxy "${NODE[PROXY]}")
+  curl "${args[@]}" "$1"
 }
 
 cmd_pause() {
@@ -1259,7 +1410,11 @@ cmd_status() {
   preflight
   load_node
   local state='stopped' inst
-  if systemctl is-active --quiet "$UNIT"; then
+  if [[ ! -f $UNIT_FILE ]]; then
+    state="${YELLOW}not set up${RESET}: the install stopped part way; run the install command again"
+  elif [[ -z $(instances) ]]; then
+    state="${YELLOW}no runner registered${RESET}: sudo node-runner register --url URL"
+  elif systemctl is-active --quiet "$UNIT"; then
     if busy; then state="${GREEN}running a job${RESET}"; else state="${GREEN}online, idle${RESET}"; fi
   elif systemctl is-enabled --quiet "$UNIT" 2>/dev/null; then
     state="${RED}stopped$(systemctl show "$UNIT" --property=Result --value | sed 's/^success$//; s/^./ (&/; s/.$/&)/')${RESET}"
@@ -1272,6 +1427,16 @@ cmd_status() {
   [[ -n ${NODE[PROXY]-} ]] && say "  proxy    ${NODE[PROXY]}"
   [[ -n ${NODE[ALLOW]-} ]] && say "  allowed  ${NODE[ALLOW]}"
   say "  disk     $(du -sh --one-file-system "$STATE_DIR" 2>/dev/null | cut -f1) in $STATE_DIR"
+  if [[ ${NODE[AUTO_UPDATE]-} == on ]]; then
+    local next
+    next=$(systemctl show "$UPDATE_UNIT.timer" --property=NextElapseUSecRealtime --value 2>/dev/null || true)
+    say "  updates  automatic: a newer release is installed within a day${next:+ (next look: $next)}"
+    local result
+    result=$(systemctl show "$UPDATE_UNIT.service" --property=Result --value 2>/dev/null || true)
+    [[ -z $result || $result == success ]] || warn "the last automatic update failed ($result): sudo journalctl -u $UPDATE_UNIT"
+  else
+    say "  updates  by hand: sudo node-runner update (or set --auto-update on)"
+  fi
   for inst in $(instances); do
     conf_read "$RUNNERS_DIR/$inst.conf"
     local hist=$ROOTFS$RUNNERS_HOME/$inst/_history/jobs.jsonl jobs=0 cpu=''
@@ -1282,7 +1447,7 @@ cmd_status() {
     say "  runner   ${BOLD}${CFG[NAME]}${RESET} for ${CFG[URL]} (labels: self-hosted${CFG[LABELS]:+, ${CFG[LABELS]//,/, }})"
     say "           $jobs jobs done here${cpu:+, $cpu CPU-hours}; registered ${CFG[REGISTERED]}"
   done
-  ((NODE[UPKEEP] >= UPKEEP)) || warn "the container's setup is older than this node-runner: run sudo node-runner upgrade"
+  [[ ! -f $UNIT_FILE ]] || ((NODE[UPKEEP] >= UPKEEP)) || warn "the container's setup is older than this node-runner: run sudo node-runner upgrade"
 }
 
 # Runs a command in the running container as the runner user, with exactly what jobs have: the container's cgroup
@@ -1373,15 +1538,30 @@ cmd_uninstall() {
   wait_idle
   systemctl disable --now --quiet "$UNIT" 2>/dev/null || true
   detach_network
+  declare -gA NODE=([AUTO_UPDATE]=off)
+  write_update_units
   rm -f "$UNIT_FILE"
-  rm -rf "/etc/systemd/system/$UNIT.d" "/etc/systemd/system.control/$UNIT.d" "/run/systemd/system.control/$UNIT.d"
+  rm -rf "/etc/systemd/system/$UNIT.d" "/etc/systemd/system.control/$UNIT.d" "/run/systemd/system.control/$UNIT.d" \
+    "/etc/systemd/system/$UPDATE_UNIT.service.d" "/etc/systemd/system/$UPDATE_UNIT.timer.d"
   systemctl daemon-reload
   systemctl reset-failed "$UNIT" 2>/dev/null || true
   rm -rf --one-file-system "$STATE_DIR"
   rm -rf "$CONF_DIR" "$RUN_DIR"
-  rm -f "$BIN"
+  rm -f "$BIN" "$BIN.previous"
   say "node-runner is removed. The packages it installed (systemd-container, passt, debootstrap, nftables) stay."
   [[ -z $urls ]] || say "The runner stays listed on GitHub as offline until a repository admin deletes it:"$'\n'"$urls"
+}
+
+# One command changes the node at a time, so the daily update never runs into the owner's own command. The lock is
+# held until the process ends; `update` passes it on to the upgrade it runs with exec (the same process).
+lock_node() {
+  [[ $EUID -eq 0 && ${NODE_RUNNER_LOCK_PID-} != "$$" ]] || return 0
+  exec 9>>"$LOCK_FILE"
+  if ! flock -n 9; then
+    say "Another node-runner command is changing this node; waiting for it to finish."
+    flock 9
+  fi
+  export NODE_RUNNER_LOCK_PID=$$
 }
 
 main() {
@@ -1402,6 +1582,9 @@ main() {
   parse_options "$@"
   if [[ ${OPT[help]-} == 1 ]]; then cmd=help; fi
   case $cmd in
+    install | register | unregister | set | pause | resume | upgrade | update | uninstall) lock_node ;;
+  esac
+  case $cmd in
     install) cmd_install ;;
     register) cmd_register ;;
     unregister) cmd_unregister ;;
@@ -1411,6 +1594,7 @@ main() {
     pause) cmd_pause ;;
     resume) cmd_resume ;;
     upgrade) cmd_upgrade ;;
+    update) cmd_update ;;
     uninstall) cmd_uninstall ;;
     _attach) cmd_attach ;;
     _detach) detach_network ;;
