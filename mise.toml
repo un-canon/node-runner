@@ -1,0 +1,30 @@
+# Shared entry points: mise run check / test / build / dev
+[tools]
+node = "26" # runs tools/std-check.mjs
+shellcheck = "0.11.0"
+shfmt = "3.12.0"
+watchexec = "2"
+
+[tasks.check]
+description = "Format (shfmt), lint (ShellCheck), convention check"
+run = [
+  "shfmt -i 2 -ci -d node-runner tests",
+  "shellcheck -x -S warning node-runner tests/*.sh tests/fake-runner/*.sh tests/fake-runner/bin/*.sh",
+  "node tools/std-check.mjs",
+]
+
+[tasks.test]
+description = "Unit tests of the pure helpers (any machine, no root)"
+run = "bash tests/unit.sh"
+
+[tasks."test:e2e"]
+description = "Installs node-runner on THIS machine and tests it end to end (root, Ubuntu 24.04; for throwaway machines such as CI's)"
+run = "sudo bash tests/e2e.sh"
+
+[tasks.build]
+description = "Nothing to compile: node-runner is one script; prints its version and SHA-256 for a release"
+run = ["bash node-runner version", "sha256sum node-runner"]
+
+[tasks.dev]
+description = "Unit tests on every change"
+run = "watchexec --watch node-runner --watch tests --clear -- bash tests/unit.sh"
