@@ -86,10 +86,28 @@ machine's CPUs, not the container's; write its PID to the container's `cgroup.pr
 ## Installing and updating
 
 **Every long command must leave a state that the same command can pick up again.** The first real install stopped
-at the start of debootstrap (cause unknown: a lost connection or Ctrl+C), and running it again was refused as
+at the start of debootstrap (its SSH window was closed, see below), and running it again was refused as
 "already installed", although no runner existed; `status` called the half-installed node "paused".
 - 2026-12-22: seen on the first owner's machine; `install` now continues when no runner is registered, `status` says
   "not set up", and an update whose container setup did not finish runs again the next time. Seen 1×.
+
+**A long child process must end with the command that started it: run it in the background, `wait` for it, and on
+HUP, INT and TERM end its whole process tree.** bash runs a trap only between commands and during `wait`, and wget
+survives SIGHUP on purpose (it moves its output to `wget-log` and goes on).
+- 2026-12-22: a closed SSH window ended the first owner's install; debootstrap and its wget went on as orphans, and
+  the second install built into the same directory at the same time. Seen 1×.
+
+**errexit holds inside a trap too: a `wait` for the process the trap has just killed returns 128+signal and ends the
+script there.** Write `wait "$pid" || true` in a trap.
+- 2026-12-22: the first version of the install's trap exited with 143, without its message and without removing its
+  temporary file; found by interrupting a real debootstrap against a mirror that never answers, before committing.
+  Seen 1×.
+
+**wget does not fall back from a stalled IPv6 connection to IPv4, as curl and apt do: give debootstrap a wgetrc that
+prefers IPv4 and times out.** A speed test with curl looks fine on such a network, because curl tries both.
+- 2026-12-22: on the first owner's machine each of debootstrap's downloads waited about 100 s over IPv6, while curl
+  measured 54 MB/s from the same mirror; `inet4_only = on` in the machine's `/etc/wgetrc` made the install fast.
+  Seen 1×.
 
 **A command that ends with "start the node" must keep a paused node paused.** `upgrade` enabled and started the
 service whenever a runner was registered, so it undid `pause`; an automatic update would have done so unattended.

@@ -209,7 +209,10 @@ script=$(register_script example-repo https://github.com/example/repo box-node h
 eq "$(grep -c "^export ACTIONS_RUNNER_INPUT_TOKEN='AABBCCDDEEFFGGHHIIJJKKLLMM123'$" <<<"$script")" 1
 eq "$(grep -c 'AABBCCDDEEFFGGHHIIJJKKLLMM123' <<<"$script")" 1
 eq "$(grep -c '^unset ACTIONS_RUNNER_INPUT_TOKEN$' <<<"$script")" 1
-eq "$(grep -c -- "--labels 'heavy'" <<<"$script")" 1
+
+it "every registration gets the node-runner label, before the owner's own labels"
+eq "$(grep -c -- "--labels 'node-runner,heavy'" <<<"$script")" 1
+eq "$(grep -c -- "--labels 'node-runner'$" <<<"$(register_script example-repo https://github.com/example/repo box-node '' '' AABBCCDDEEFFGGHHIIJJKKLLMM123)")" 1
 
 it "the setup script is valid bash, and so are the scripts it writes"
 NODE=([MIRROR]=http://mirrors.example.com/ubuntu/ [SECURITY_MIRROR]=http://security.example.com/ubuntu/ [PACKAGES]=ci [EXTRA_PACKAGES]='')
@@ -269,6 +272,12 @@ eq "$(
   choose_network
   printf '%s' "${NODE[AUTO_UPDATE]}"
 )" on
+
+it "debootstrap's downloads try IPv4 first, and a stalled one times out instead of hanging"
+rc=$(wgetrc_text)
+eq "$(grep -c '^prefer_family = IPv4$' <<<"$rc")" 1
+eq "$(grep -c '^connect_timeout = [1-9][0-9]*$' <<<"$rc")" 1
+eq "$(grep -c '^read_timeout = [1-9][0-9]*$' <<<"$rc")" 1
 
 it "the daily update runs node-runner update --auto at a random time, and catches up after the machine was off"
 service=$(update_service_text)

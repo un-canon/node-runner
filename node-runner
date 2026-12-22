@@ -12,7 +12,7 @@ shopt -s nullglob
 
 readonly VERSION=0.2.1
 # Version of what is set up inside the container; `node-runner upgrade` brings an older container up to it.
-readonly UPKEEP=1
+readonly UPKEEP=2
 
 readonly MACHINE=node-runner
 readonly UNIT=node-runner.service
@@ -26,6 +26,8 @@ readonly RUN_DIR=/run/node-runner
 # The container's network namespace, bind-mounted here while the container runs (cmd_attach)
 readonly NETNS_FILE=$RUN_DIR/netns
 readonly BIN=/usr/local/sbin/node-runner
+# A label every registration gets, so that tools can tell node-runner's runners from others
+readonly RUNNER_LABEL=node-runner
 # Where `update` finds the latest release: its node-runner and node-runner.sha256
 readonly RELEASES=${NODE_RUNNER_RELEASES:-https://github.com/un-canon/node-runner/releases/latest/download}
 # The daily automatic update (set --auto-update on): a timer and the service it starts
@@ -310,6 +312,19 @@ version_newer() {
 script_version() { sed -n 's/^readonly VERSION=\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
 script_upkeep() { sed -n 's/^readonly UPKEEP=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
 
+# wget's settings for debootstrap, which downloads with it: IPv4 first, because some networks give machines an IPv6
+# path that stalls and wget, unlike apt and curl, does not fall back by itself; and timeouts, so that a stalled
+# download is retried (and resumed) instead of hanging
+wgetrc_text() {
+  cat <<'RC'
+prefer_family = IPv4
+dns_timeout = 20
+connect_timeout = 20
+read_timeout = 60
+tries = 5
+RC
+}
+
 # The units of the daily automatic update
 update_service_text() {
   cat <<UNIT
@@ -518,12 +533,24 @@ container_root() {
 
 build_rootfs() {
   [[ -x $ROOTFS/usr/bin/bash ]] && return 0
-  local partial=$STATE_DIR/rootfs.partial
+  local partial=$STATE_DIR/rootfs.partial rc pid status=0
   step "Building the container's Ubuntu 24.04 (debootstrap from ${NODE[MIRROR]})"
   rm -rf --one-file-system "$partial"
   mkdir -p "$partial"
-  debootstrap --variant=minbase --components=main,universe --include=ca-certificates,curl \
-    noble "$partial" "${NODE[MIRROR]}" || die "debootstrap failed; check the mirror (--mirror URL)"
+  rc=$(mktemp)
+  wgetrc_text >"$rc"
+  # In the background, so that an install that is stopped (Ctrl+C, a closed SSH window) can end it and its downloads
+  # too, instead of leaving them to write into the next attempt's tree: bash runs a trap only between commands, and
+  # during `wait`
+  WGETRC=$rc debootstrap --variant=minbase --components=main,universe --include=ca-certificates,curl \
+    noble "$partial" "${NODE[MIRROR]}" &
+  pid=$!
+  # (errexit holds in a trap too, and `wait` reports the signal that ended debootstrap: hence the `|| true`)
+  trap 'kill_tree "$pid"; wait "$pid" 2>/dev/null || true; rm -f "$rc"; die "stopped; run the install command again to pick up where it stopped"' INT TERM HUP
+  wait "$pid" || status=$?
+  trap - INT TERM HUP
+  rm -f "$rc"
+  ((status == 0)) || die "debootstrap failed; check the mirror (--mirror URL)"
   mv "$partial" "$ROOTFS"
 }
 
@@ -544,7 +571,6 @@ busy() {
   return 1
 }
 
-# Waits until no job runs, unless --now was given
 # Waits for a running job to finish, unless --now; $1 says why, instead of the usual line
 wait_idle() {
   [[ ${OPT[now]-} == 1 ]] && return 0
@@ -669,7 +695,11 @@ cmd_attach() {
   # pasta joins the namespace as root, then drops its privileges and sandboxes itself. No port is forwarded into
   # the container (-t, -u) and none out of it to this machine's loopback (-T, -U), except a local proxy's port.
   # It stops with the service (it is in the service's cgroup), not by watching the namespace (--no-netns-quit).
-  pasta --config-net --quiet --runas 0:0 --no-map-gw -t none -u none -T "$tcp_ns" -U none \
+  # Jobs get IPv4 only, like on GitHub's hosted runners: some networks give machines an IPv6 path that stalls, and
+  # many tools (wget, Python) do not fall back to IPv4. A machine without an IPv4 route keeps IPv6 (NAT64).
+  local family=()
+  [[ -z $(ip -4 route show default 2>/dev/null) ]] || family=(--ipv4-only)
+  pasta "${family[@]}" --config-net --quiet --runas 0:0 --no-map-gw -t none -u none -T "$tcp_ns" -U none \
     --dns-forward "$DNS_ADDR" --netns "$NETNS_FILE" --no-netns-quit -P "$RUN_DIR/pasta.pid" ||
     die "pasta could not connect the container to the network"
   apply_limits
@@ -734,8 +764,17 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 SOURCES
 echo '--> packages (this takes a while the first time)'
 apt-get update -qq
-apt-get -y -qq -o Dpkg::Options::=--force-confold full-upgrade >/dev/null
-apt-get -y -qq -o Dpkg::Options::=--force-confold install --no-install-recommends $packages >/dev/null
+# apt-get with what it will download, then a line at each fifth of the download and of the installation
+apt_progress() {
+  local what=\$1
+  shift
+  echo "    \$what: \$(apt-get -y -qq --print-uris "\$@" | awk '{ n++; s += \$3 } END { printf "%d packages to download, %.0f MB", n, s / 1048576 }')"
+  apt-get -y -q -o APT::Status-Fd=3 -o Dpkg::Options::=--force-confold "\$@" 3>&1 >/dev/null | awk -F: -v what="\$what" '
+    \$1 == "dlstatus" && int(\$3 / 20) > d { d = int(\$3 / 20); printf "    %s: %d%% downloaded\\n", what, d * 20; fflush() }
+    \$1 == "pmstatus" && int(\$3 / 20) > i { i = int(\$3 / 20); printf "    %s: %d%% installed\\n", what, i * 20; fflush() }'
+}
+apt_progress updates full-upgrade
+apt_progress packages install --no-install-recommends $packages
 # jobs never get root: no sudo in the container
 if dpkg-query -W -f '\${Status}' sudo 2>/dev/null | grep -q 'install ok installed'; then apt-get -y -qq purge sudo >/dev/null; fi
 apt-get -y -qq clean
@@ -890,7 +929,7 @@ fi
 chown -R $RUNNER_USER:$RUNNER_USER $dir
 echo '--> registering $name with $url${labels:+ (labels: $labels)}'
 export ACTIONS_RUNNER_INPUT_TOKEN='$token'
-runuser -u $RUNNER_USER -- ./config.sh --unattended --url '$url' --name '$name' --work _work --replace$([[ -n $labels ]] && printf " --labels '%s'" "$labels")$([[ -n $group ]] && printf " --runnergroup '%s'" "$group")
+runuser -u $RUNNER_USER -- ./config.sh --unattended --url '$url' --name '$name' --work _work --replace --labels '$RUNNER_LABEL${labels:+,$labels}'$([[ -n $group ]] && printf " --runnergroup '%s'" "$group")
 unset ACTIONS_RUNNER_INPUT_TOKEN
 $(env_script "$dir")
 SCRIPT
@@ -1145,6 +1184,7 @@ do_register() {
 }
 
 cmd_install() {
+  local started=$SECONDS
   preflight
   if [[ -f $CONF ]]; then
     [[ -z $(instances) ]] || die "node-runner is already installed here. Use: node-runner status | register | set | upgrade | uninstall"
@@ -1211,12 +1251,12 @@ cmd_install() {
   step "Starting"
   start_node
   cmd_check || warn "a check failed: see above"
-  summary
+  summary "$(((SECONDS - started + 59) / 60))"
 }
 
 summary() {
   say ''
-  say "${BOLD}Done.${RESET} Jobs get $(limits_text)."
+  say "${BOLD}Done${RESET} in $1 min. Jobs get $(limits_text)."
   say "  Change that:         sudo node-runner set --cpus N --memory GB"
   say "  See what it does:    sudo node-runner status"
   say "  Stop taking jobs:    sudo node-runner pause      (and resume)"
@@ -1492,6 +1532,8 @@ cmd_check() {
   listener=$!
   sleep 0.5
   gw=$(ip route show default 2>/dev/null | awk '{ print $3; exit }')
+  local ipv4=0
+  [[ -z $gw ]] || ipv4=1
   for a in $(own_addresses); do is_ipv4 "$a" && targets+=" $a:$p2"; done
   targets+=" ${gw:+$gw:80 $gw:443 $gw:22} 10.0.0.1:80 172.16.0.1:80 192.168.0.1:80 192.168.1.1:80 100.100.100.100:53 169.254.169.254:80"
   mem_bytes=$(gb_bytes "${NODE[MEMORY_GB]}")
@@ -1516,6 +1558,10 @@ for t in $targets; do
 done
 getent hosts github.com >/dev/null && ok "DNS works" || no "DNS does not work"
 out=\$(try github.com 443 || true); case "\$out" in *connected*) ok "github.com:443 reachable" ;; *) no "github.com:443 unreachable: \$out" ;; esac
+# (from /proc: the container need not have iproute2; scope 00 is a global address, link-local ones are fe80::/10)
+if [ $ipv4 = 1 ]; then
+  if awk '\$4 == "00" { found = 1 } END { exit !found }' /proc/net/if_inet6 2>/dev/null; then no "jobs have IPv6 addresses"; else ok "IPv4 only, like GitHub's hosted runners"; fi
+fi
 exit \$bad
 PROBE
   )
@@ -1564,10 +1610,33 @@ lock_node() {
   [[ $EUID -eq 0 && ${NODE_RUNNER_LOCK_PID-} != "$$" ]] || return 0
   exec 9>>"$LOCK_FILE"
   if ! flock -n 9; then
-    say "Another node-runner command is changing this node; waiting for it to finish."
+    say "Another node-runner command is changing this node; waiting for it to finish:"
+    local pid
+    for pid in $(lock_holders | head -n 3); do say "  $(ps -o pid=,etime=,args= -p "$pid" 2>/dev/null | cut -c1-150)"; done
     flock 9
   fi
   export NODE_RUNNER_LOCK_PID=$$
+}
+
+# Ends process $1 and every process it started
+kill_tree() {
+  local tree=("$1") next=("$1") p
+  while ((${#next[@]})); do
+    mapfile -t next < <(for p in "${next[@]}"; do pgrep -P "$p"; done)
+    tree+=("${next[@]}")
+  done
+  kill -TERM "${tree[@]}" 2>/dev/null || true
+}
+
+# The processes that have the lock file open (a command's children keep it until they end)
+lock_holders() {
+  local fd pid
+  for fd in /proc/[0-9]*/fd/*; do
+    [[ $(readlink "$fd" 2>/dev/null) == "$LOCK_FILE" ]] || continue
+    pid=${fd#/proc/}
+    pid=${pid%%/*}
+    [[ $pid == "$$" ]] || printf '%s\n' "$pid"
+  done | sort -nu
 }
 
 main() {

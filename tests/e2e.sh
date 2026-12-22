@@ -126,6 +126,21 @@ expect "status says the install stopped part way" bash -c "'$nr' status | grep -
 expect "no service was set up" gone /etc/systemd/system/node-runner.service
 expect "update waits for the install to finish" not "$nr" update
 
+step "an install that is stopped ends its downloads too"
+# a mirror that accepts connections and never answers
+systemd-socket-activate --accept -l 127.0.0.1:8099 sleep 600 >/dev/null 2>&1 &
+listeners+=("$!")
+sleep 0.5
+bash "$script" install --url https://github.com/example/one --mirror http://127.0.0.1:8099/ubuntu/ \
+  --runner-tarball "$work/runner.tgz" --token-stdin --yes <<<"$token1" >"$work/hup.log" 2>&1 &
+installer=$!
+wait_for 120 "debootstrap is downloading" pgrep -f 'debootstrap --variant'
+kill -HUP "$installer"
+wait "$installer"
+expect "the stopped install fails" test "$?" -ne 0
+expect "it says how to go on" grep -q 'run the install command again' "$work/hup.log"
+wait_for 10 "debootstrap and its downloads ended with it" not pgrep -f '127.0.0.1:8099/ubuntu'
+
 step "install with the stand-in runner (packages: $packages)"
 heard=$(listening)
 printf '%s\n' "$token1" | bash "$script" install --url https://github.com/example/one --labels heavy,big --cpus 2 \
@@ -133,6 +148,10 @@ printf '%s\n' "$token1" | bash "$script" install --url https://github.com/exampl
 expect "install succeeds" eq "${PIPESTATUS[1]}" 0
 expect "install picked up where the stopped one ended" grep -q 'picks up where it stopped' "$work/install.log"
 expect "install reports the runner waiting for jobs" grep -q 'waiting for jobs' "$work/install.log"
+expect "install showed what it downloads" grep -q 'packages to download' "$work/install.log"
+expect "install showed the progress of the packages" grep -q '% installed' "$work/install.log"
+expect "install said how long it took" grep -q 'Done in [0-9]* min' "$work/install.log"
+expect "jobs get IPv4 only, like on GitHub's hosted runners" grep -q 'ok    IPv4 only' "$work/install.log"
 expect "the check run by install passed" not grep -q 'FAIL' "$work/install.log"
 expect "the service is active" systemctl is-active --quiet node-runner
 expect "the service starts at boot" systemctl is-enabled --quiet node-runner
@@ -155,7 +174,7 @@ step "the token was used once and stored nowhere"
 log=$runners/example-one/.config-log
 expect "config.sh got the token through its environment" grep -qx 'token-in-environment: yes' "$log"
 expect "config.sh ran as the runner user" grep -qx 'uid: 1001' "$log"
-expect "config.sh got the labels" grep -q -- '--labels heavy,big' "$log"
+expect "config.sh got the labels, node-runner's own first" grep -q -- '--labels node-runner,heavy,big' "$log"
 expect "the token is not in config.sh's arguments" not grep -qF "$token1" "$log"
 expect "the token is in no file of node-runner's" nowhere "$token1" /etc/node-runner /var/lib/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner /etc/systemd/system/node-runner.service
 expect "the token is not in the journal" not bash -c "journalctl --no-pager -o cat | grep -qF '$token1'"
@@ -289,6 +308,7 @@ started=$(date +%s)
 "$nr" set --memory 3 >"$work/locked.log" 2>&1
 waited=$(($(date +%s) - started))
 expect "set said it waits for the other command" grep -q 'Another node-runner command' "$work/locked.log"
+expect "and which one" grep -q 'sleep 6' "$work/locked.log"
 expect "set waited for it (${waited}s)" test "$waited" -ge 3
 wait "$locker"
 

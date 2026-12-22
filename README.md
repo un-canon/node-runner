@@ -23,10 +23,13 @@ from an admin of the repository: *Settings > Actions > Runners > New self-hosted
 `./config.sh --url ... --token XXXXX` line, or `gh api -X POST repos/OWNER/REPO/actions/runners/registration-token
 --jq .token` prints one. It is valid for one hour, is used once and is never stored ([ADR-0003](docs/adr/0003-registration-token.md)).
 
-The first install takes a few minutes: it builds the container's Ubuntu from your machine's own apt mirror and
-installs what CI jobs usually need (compilers, Java, Playwright's browser libraries and fonts, NSIS and LLVM for
-Windows cross builds). At the end it checks the isolation from inside the container and prints the result. If it
-stops part way (a lost connection, Ctrl+C), run the same command again: it picks up where it stopped.
+The first install takes a few minutes and shows how far it has got: it builds the container's Ubuntu from your
+machine's own apt mirror and installs what CI jobs usually need (compilers, Java, Playwright's browser libraries and
+fonts, NSIS and LLVM for Windows cross builds). Downloads try IPv4 first and give up on a stalled connection after a
+minute, retrying, so a network whose IPv6 path stalls does not stall the install. At the end it checks the isolation
+from inside the container and prints the result. If it stops part way (a lost connection, Ctrl+C), it ends its
+downloads too; run the same command again and it picks up where it stopped. Over SSH, running it inside `tmux` keeps
+it going when the connection drops.
 
 Workflows then pick the runner by its labels:
 
@@ -41,12 +44,13 @@ jobs:
 | Jobs can | Jobs cannot |
 | --- | --- |
 | use the CPUs and memory the owner gave them (`nproc` shows the number) | become root (no sudo, no capabilities, setuid programs do not elevate) |
-| reach the public internet, with DNS | see the machine's files or other users' processes |
+| reach the public internet over IPv4, with DNS, as on GitHub's hosted runners | see the machine's files or other users' processes |
 | keep tool caches in their home between jobs | reach the machine's own services (loopback or its addresses) |
 | build packages and installers | reach private, link-local (cloud metadata) or other reserved addresses |
 | | run Docker (use GitHub's hosted runners for `services:` and container jobs) |
 
-`sudo node-runner check` proves the right-hand column from inside the running container at any time.
+`sudo node-runner check` proves the right-hand column from inside the running container at any time. Jobs get IPv6
+only on a machine without an IPv4 route, such as one behind NAT64.
 
 ## For the machine's owner
 
@@ -103,7 +107,13 @@ sudo node-runner.previous upgrade
 
 - One machine can serve several repositories: `sudo node-runner register --url https://github.com/OWNER/OTHER`
   asks for that repository's token and adds a second runner in the same container.
-- GitHub adds the labels `self-hosted`, `Linux` and `X64` (or `ARM64`); `--labels` adds yours.
+- GitHub adds the labels `self-hosted`, `Linux` and `X64` (or `ARM64`). node-runner adds `node-runner`, so that tools
+  can tell its runners from others (runners registered before 0.2.1 get it when they register again); `--labels`
+  adds yours.
+- GitHub cannot rename a runner: register it again under the new name, with a new token and the same labels, then
+  delete the old entry, which stays behind as offline: `sudo node-runner unregister NAME` (`status` lists the names;
+  it waits for a running job), then `sudo node-runner register --url https://github.com/OWNER/REPO --labels heavy
+  --name NEW-NAME`.
 - Removing access: delete the runner under *Settings > Actions > Runners*. `sudo node-runner unregister NAME` and
   `uninstall` clean up the machine.
 - Jobs on this runner get `/sys/fs/cgroup/memory.max` and `cpu.max` with the owner's limits, to size test workers.
