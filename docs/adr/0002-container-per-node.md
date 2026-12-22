@@ -71,7 +71,8 @@ from the machine's own apt mirror, run by `node-runner.service` with systemd-nsp
   the next start. Less memory waits until a running job has finished (unless `--now`; ADR-0005): without swap, a job
   that already uses more than the new limit is killed by the kernel. More memory and CPU changes apply at once; a
   running job keeps the worker count it chose at its start. A copy is written to the container's own cgroup (`memory.max`,
-  `cpu.max`), where jobs can read it to size their test workers.
+  `cpu.max`), where jobs can read it to size their test workers; it is written before the network comes up, so the
+  first job after a start, which the runners take as soon as they connect, reads it too.
 - **Restarts.** A runner that exits with an error restarts the container (Restart=on-failure), once the other runners
   have finished their jobs; one that GitHub removed stays stopped. Stopping the service stops the runners' listeners
   (`--kill-signal=SIGRTMIN+3`: the stub sends SIGTERM, then SIGHUP, and the start script passes SIGTERM to each

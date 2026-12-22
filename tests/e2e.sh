@@ -74,8 +74,13 @@ wait_for() {
 listening() { journalctl -u node-runner -o cat --no-pager | grep -c 'Listening for Jobs' || true; }
 # true once the runners said it $2 more times than the count $1
 listening_since() { (($(listening) >= $1 + $2)); }
+# true once the queued job was taken and runs: the listener removed the job file, and a worker runs. (A worker alone
+# could be the previous job, which reports its result after its last step.)
+running_job() { [[ ! -f $runners/example-one/job ]] && "$nr" status | grep -q 'running a job'; }
 # true once the job history has $1 lines (wait_for runs it again each second; a "$(...)" argument would be read once)
 recorded() { [[ $(wc -l <"$history") == "$1" ]]; }
+# true once $1 jobs have started since the machine's journal began
+jobs_started() { (($(said 'fake runner: job started') >= $1)); }
 # How many lines of the runners' output contain $1
 said() { journalctl -u node-runner -o cat --no-pager | grep -c -- "$1" || true; }
 # A command in the container, as a job runs
@@ -223,7 +228,7 @@ expect "node-runner check still passes" "$nr" check
 step "pause lets a running job finish and takes no new one meanwhile"
 done_before=$(said 'fake runner: job done') failed_before=$(said 'fake runner: job failed')
 echo 15 >"$runners/example-one/job"
-wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+wait_for 20 "a job is running" running_job
 started=$(date +%s)
 "$nr" pause >"$work/pause.log" 2>&1 &
 pauser=$!
@@ -255,7 +260,7 @@ wait_for 30 "and is recorded" recorded 3
 
 step "a pause stopped while it waits leaves the node taking jobs"
 echo 10 >"$runners/example-one/job"
-wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+wait_for 20 "a job is running" running_job
 "$nr" pause >"$work/pause-stopped.log" 2>&1 &
 pauser=$!
 sleep 3
@@ -275,7 +280,7 @@ step "a job the runner takes as it stops is stopped too, and pause says so"
 # the job queued behind it is taken at once
 failed_before=$(said 'job failed: The runner has received a shutdown signal')
 echo 3 quiet >"$runners/example-one/job"
-wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+wait_for 20 "a job is running" running_job
 "$nr" pause >"$work/pause-took.log" 2>&1 &
 pauser=$!
 sleep 1
@@ -293,7 +298,7 @@ wait_for 60 "the runner listens again" listening_since "$heard" 1
 step "pause --now stops a running job at once, and GitHub shows it failed"
 failed_before=$(said 'job failed: The runner has received a shutdown signal')
 echo 120 >"$runners/example-one/job"
-wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+wait_for 20 "a job is running" running_job
 started=$(date +%s)
 expect "pause --now succeeds" "$nr" pause --now
 waited=$(($(date +%s) - started))
@@ -371,8 +376,9 @@ wait_for 90 "the runner listens again" listening_since "$heard" 1
 
 step "more memory applies during a job; less is planned for when it has finished"
 done_before=$(said 'fake runner: job done') failed_before=$(said 'fake runner: job failed')
+started_before=$(said 'fake runner: job started')
 echo 12 >"$runners/example-one/job"
-wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+wait_for 20 "a job is running" running_job
 started=$(date +%s)
 expect "set --memory 3 succeeds" "$nr" set --memory 3
 expect "more memory did not wait for the job ($(($(date +%s) - started))s)" bash -c "'$nr' status | grep -q 'running a job'"
@@ -401,14 +407,14 @@ expect "no job failed" eq "$(said 'fake runner: job failed')" "$failed_before"
 expect "the unit keeps 2 GB for the next start" grep -qx 'MemoryMax=2G' /etc/systemd/system/node-runner.service
 expect "the planned service is gone" gone /etc/systemd/system/node-runner-planned.service
 wait_for 60 "the runner listens again" listening_since "$heard" 1
-wait_for 30 "the job queued meanwhile runs now" test ! -f "$runners/example-one/job"
-expect "it got 2 GB: it ran after the change" bash -c "journalctl -u node-runner -o cat --no-pager | grep 'job started' | tail -n 1 | grep -q 'memory.max $((2 * 1024 * 1024 * 1024))'"
+wait_for 30 "the job queued meanwhile runs now" jobs_started $((started_before + 2))
+expect "it got 2 GB: it ran after the change" bash -c "journalctl -u node-runner -o cat --no-pager | grep 'fake runner: job started' | tail -n 1 | grep -q 'memory.max $((2 * 1024 * 1024 * 1024))$'"
 expect "jobs see 2 GB" eq "$(in_job 'cat /sys/fs/cgroup/memory.max')" $((2 * 1024 * 1024 * 1024))
 wait_for 30 "and it finishes" not bash -c "'$nr' status | grep -q 'running a job'"
 
 step "a change planned for after the running job can be called off"
 echo 8 >"$runners/example-one/job"
-wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+wait_for 20 "a job is running" running_job
 before=$(invocation)
 expect "set --cpus 2 --after-job succeeds" "$nr" set --cpus 2 --after-job
 expect "status shows the planned change" bash -c "'$nr' status | grep -q 'planned  CPUs'"

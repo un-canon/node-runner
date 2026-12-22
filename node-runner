@@ -861,6 +861,8 @@ cmd_attach() {
     sleep 0.2
   done
   [[ -n $leader ]] || die "the container did not register with systemd-machined"
+  # the limits first: the runners start once the network is up, and a job reads them to size its workers
+  apply_limits
   if [[ -n ${NODE[PROXY]} ]]; then
     read -r proxy_host proxy_port < <(proxy_endpoint "${NODE[PROXY]}")
     is_loopback "$proxy_host" && tcp_ns=$proxy_port
@@ -884,7 +886,6 @@ cmd_attach() {
   pasta "${family[@]}" --config-net --quiet --runas 0:0 --no-map-gw -t none -u none -T "$tcp_ns" -U none \
     --dns-forward "$DNS_ADDR" --netns "$NETNS_FILE" --no-netns-quit -P "$RUN_DIR/pasta.pid" ||
     die "pasta could not connect the container to the network"
-  apply_limits
   for ((i = 0; i < 30; i++)); do
     if nsenter --target "$leader" --net ip route show default 2>/dev/null | grep -q . ||
       nsenter --target "$leader" --net ip -6 route show default 2>/dev/null | grep -q .; then
