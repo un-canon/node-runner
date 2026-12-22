@@ -2,8 +2,8 @@
 # A stand-in for the monitor that node-runner reports to (ADR-0007), for tests/e2e.sh: socat runs it for each HTTPS
 # connection, with the request on standard input and the answer going out on standard output. It keeps each request
 # in DIR ($1) as N.headers and N.body (N: when it came, in ns), and answers with the HTTP status in DIR/status (200
-# when there is none) and the monitor's clock in a Team-Time header (ms since the epoch), moved by the milliseconds in
-# DIR/shift; it answers late by the seconds in DIR/delay.
+# when there is none), the body in DIR/answer ({"ok":true} when there is none), and the monitor's clock in a Team-Time
+# header (ms since the epoch), moved by the milliseconds in DIR/shift; it answers late by the seconds in DIR/delay.
 dir=$1
 export LC_ALL=C
 id=$(date +%s%N)
@@ -23,6 +23,6 @@ mv "$dir/$id.body.part" "$dir/$id.body"
 sleep "$(cat "$dir/delay" 2>/dev/null || echo 0)"
 status=$(cat "$dir/status" 2>/dev/null || echo 200)
 shift_ms=$(cat "$dir/shift" 2>/dev/null || echo 0)
-answer='{"ok":true}'
+answer=$(cat "$dir/answer" 2>/dev/null || echo '{"ok":true}')
 printf 'HTTP/1.1 %s Answer\r\nTeam-Time: %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
   "$status" "$(($(date +%s%3N) + shift_ms))" "${#answer}" "$answer"

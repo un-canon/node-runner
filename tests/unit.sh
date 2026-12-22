@@ -424,6 +424,51 @@ eq "${OPT[report]}" https://monitor.example.com/api/nodes/report
 eq "${OPT[report_id]}" 0123.access
 eq "${OPT[report_key_stdin]}" 1
 
+it "the monitor's answer reads as accepted, refused or failed, with the reason it named, or as no answer"
+eq "$(answer_text 200)" 'accepted (HTTP 200)'
+eq "$(answer_text 204 not_linked)" 'accepted (HTTP 204)'
+eq "$(answer_text 403 not_linked)" 'refused (HTTP 403: not_linked)'
+eq "$(answer_text 401)" 'refused (HTTP 401)'
+eq "$(answer_text 302)" 'refused (HTTP 302)'
+eq "$(answer_text 502)" 'failed (HTTP 502)'
+eq "$(answer_text 000)" 'no answer'
+eq "$(answer_text '')" 'no answer'
+
+it "a refusal's reason is the error code of its JSON body's first 4 KiB, and only a plain code passes"
+eq "$(answer_error '{"error":"not_linked"}')" not_linked
+eq "$(answer_error '{"ok": false, "error" : "wrong_name", "detail": "no"}')" wrong_name
+eq "$(answer_error '{"error":"invalid_token","error_description":"Missing or invalid access token"}')" invalid_token
+eq "$(answer_error '<html><body>Forbidden</body></html>')" ''
+eq "$(answer_error '{"error":"two words"}')" ''
+eq "$(answer_error $'{"error":"\e[31mred"}')" ''
+eq "$(answer_error '{"error":""}')" ''
+eq "$(answer_error "{\"error\":\"$(printf 'a%.0s' {1..65})\"}")" ''
+eq "$(answer_error "{\"pad\":\"$(printf '%4100s' '')\",\"error\":\"late\"}")" ''
+
+it "of several runner names' answers, the first refusal stands for them all, else the first answer"
+ok answer_stands '' 200
+ok answer_stands '' 403
+ok answer_stands 200 403
+ok answer_stands 204 000
+no answer_stands 200 200
+no answer_stands 403 200
+no answer_stands 403 401
+
+it "what to do about an answer: link the key to the runner name it was for, check the address or the key; nothing once accepted"
+eq "$(answer_hint 200 '' box-node)" ''
+eq "$(answer_hint 200 not_linked box-node)" ''
+eq "$(answer_hint 403 not_linked box-node)" "on the monitor, link this key's Client ID to box-node"
+eq "$(answer_hint 403 wrong_name box-node)" "on the monitor, link this key's Client ID to box-node as well"
+eq "$(answer_hint 409 wrong_name box-node)" "on the monitor, link this key's Client ID to box-node as well"
+eq "$(answer_hint 403 report_only box-node)" 'the key may only send reports, and this address takes none: check the address'
+ok grep -q 'sign-in page.*set --report' <<<"$(answer_hint 302 '' box-node)"
+ok grep -q 'expired or been revoked.*set --report' <<<"$(answer_hint 401 '' box-node)"
+ok grep -q 'expired or been revoked' <<<"$(answer_hint 401 invalid_token box-node)"
+eq "$(answer_hint 403 '' box-node)" 'check the address and the key'
+eq "$(answer_hint 404 '' box-node)" 'check the address'
+eq "$(answer_hint 503 '' box-node)" 'the monitor has a problem of its own'
+eq "$(answer_hint 000 '' box-node)" 'check the address, and that this machine can reach it'
+
 it "a report is JSON in the monitor's format; strings are escaped, cut at 200 bytes, without control characters"
 eq "$(report_json box-node online false 0.5.0 2 4 9 '')" \
   '{"name":"box-node","phase":"online","working":false,"agent":"node-runner","client":"0.5.0","memoryGb":4,"cpus":2,"diskGb":9,"faults":[]}'

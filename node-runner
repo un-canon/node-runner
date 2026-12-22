@@ -458,12 +458,44 @@ worker_instance() {
   if [[ $1 =~ ^$RUNNERS_HOME/([A-Za-z0-9._-]+)/bin(\.[0-9.]+)?/Runner\.Worker$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
 }
 
-# The monitor's answer (an HTTP status; 000 for none) in words, for status
+# The monitor's answer in words ($1: the HTTP status, 000 for none; $2: the error code its body named, if any)
 answer_text() {
   case $1 in
     2??) printf 'accepted (HTTP %s)' "$1" ;;
     000 | '') printf 'no answer' ;;
-    *) printf 'refused (HTTP %s)' "$1" ;;
+    5??) printf 'failed (HTTP %s%s)' "$1" "${2:+: $2}" ;;
+    *) printf 'refused (HTTP %s%s)' "$1" "${2:+: $2}" ;;
+  esac
+}
+
+# The error code that the body of a refusal names, as in {"error":"not_linked"}, from its first 4 KiB; nothing when it
+# names none, or one that is not a plain code (letters, digits, '.', '_' or '-'), so what is printed is never the
+# monitor's own text
+answer_error() {
+  local re='"error"[[:space:]]*:[[:space:]]*"([A-Za-z0-9._-]{1,64})"'
+  if [[ ${1:0:4096} =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+}
+
+# Whether the answer to the next runner name's report ($2: its HTTP status) stands for a round of reports instead of
+# the one kept so far ($1; nothing before the first): the first answer does, then the first that is not an acceptance,
+# since that is the one to do something about
+answer_stands() { [[ -z $1 || ($1 == 2?? && $2 != 2??) ]]; }
+
+# What to do about the monitor's answer ($1: the HTTP status, $2: the error code its body named, $3: the runner name
+# the report was for); nothing for an accepted one. The codes are the ones a monitor that links keys to runner names
+# answers with (ADR-0007).
+answer_hint() {
+  case $1:$2 in
+    2??:*) ;;
+    *:not_linked) printf "on the monitor, link this key's Client ID to %s" "$3" ;;
+    *:wrong_name) printf "on the monitor, link this key's Client ID to %s as well" "$3" ;;
+    *:report_only) printf 'the key may only send reports, and this address takes none: check the address' ;;
+    000:* | :*) printf 'check the address, and that this machine can reach it' ;;
+    3??:*) printf 'the monitor answered with a sign-in page, so it did not take the key: set the right key (and Client ID) with set --report' ;;
+    401:*) printf 'the monitor did not take the key (it may have expired or been revoked): set the right key (and Client ID) with set --report' ;;
+    404:*) printf 'check the address' ;;
+    5??:*) printf 'the monitor has a problem of its own' ;;
+    *) printf 'check the address and the key' ;;
   esac
 }
 
@@ -1863,7 +1895,7 @@ report_events() {
 # memory ran out in), CUTS (jobs cut off) and RESTARTS (systemd's restart counts), one entry per line
 declare -A S=() F=()
 HITS=() CUTS=() RESTARTS=() FAULT_LINES=() REPORT_NAMES=()
-NOW=0 SINCE='' FAULTS_JSON='' REPORT_CODE='' REPORT_SKEW=''
+NOW=0 SINCE='' FAULTS_JSON='' REPORT_CODE='' REPORT_ERROR='' REPORT_SKEW=''
 report_load() {
   local k
   S=() HITS=() CUTS=() RESTARTS=()
@@ -1920,7 +1952,7 @@ report_facts() {
     F[room_mb]=$(((NODE[DISK_GB] * 1024 * 1024 * 1024 - alloc) / 1024 / 1024))
   fi
   F[restarts]=$(systemctl show "$UNIT" --property=NRestarts --value 2>/dev/null || true)
-  if [[ -f $REPORT_DIR/last ]]; then read -r _ _ skew <"$REPORT_DIR/last" || true; fi
+  if [[ -f $REPORT_DIR/last ]]; then read -r _ _ skew _ <"$REPORT_DIR/last" || true; fi
   [[ ! $skew =~ ^-?[0-9]+$ ]] || F[skew]=$skew
   F[oom]=0
   inv=$(systemctl show "$UNIT" --property=InvocationID --value 2>/dev/null || true)
@@ -2145,26 +2177,35 @@ faults_json() {
 }
 
 # Sends the report $1 to the monitor ($2: its address, $3: the service token's Client ID or nothing, $4: the key; the
-# key reaches curl only on its standard input). Sets REPORT_CODE, the HTTP status (000 for no answer), and, when the
-# answer carries the monitor's clock (Team-Time, ms) and came within 10 s, REPORT_SKEW: how far this machine's clock
-# is ahead of it, in seconds. Notes both in REPORT_DIR/last. Succeeds on a 2xx.
+# key reaches curl only on its standard input). Sets REPORT_CODE, the HTTP status (000 for no answer); REPORT_ERROR,
+# the error code that a refusal's body names (answer_error); and, when the answer carries the monitor's clock
+# (Team-Time, ms) and came within 10 s, REPORT_SKEW: how far this machine's clock is ahead of it, in seconds. The
+# answer itself is read from a file only root can read, at most 64 KiB of it, and deleted. Succeeds on a 2xx.
 send_report() {
-  local body=$1 url=$2 id=$3 key=$4 dump t0 t1 team
-  local -a args=(--silent --output /dev/null --write-out '%{http_code}' --max-time 10 --connect-timeout 5
-    --proto "=https" --tlsv1.2 --header @- --header 'Content-Type: application/json' --data-binary "$body")
+  local body=$1 url=$2 id=$3 key=$4 dump answer t0 t1 team
+  dump=$(mktemp "$REPORT_DIR/headers.XXXXXX")
+  answer=$(mktemp "$REPORT_DIR/answer.XXXXXX")
+  local -a args=(--silent --output "$answer" --max-filesize 65536 --write-out '%{http_code}' --max-time 10
+    --connect-timeout 5 --proto "=https" --tlsv1.2 --header @- --header 'Content-Type: application/json'
+    --data-binary "$body")
   [[ -z ${NODE[PROXY]-} ]] || args+=(--proxy "${NODE[PROXY]}")
-  dump=$(mktemp "$REPORT_DIR/answer.XXXXXX")
-  REPORT_SKEW=''
+  REPORT_SKEW='' REPORT_ERROR=''
   t0=$(date +%s%3N)
   REPORT_CODE=$(report_headers "$id" "$key" | curl "${args[@]}" --dump-header "$dump" "$url" 2>/dev/null) || true
   t1=$(date +%s%3N)
   team=$(tr -d '\r' <"$dump" | awk 'tolower($1) == "team-time:" && $2 ~ /^[0-9]+$/ { v = $2 } END { print v }')
-  rm -f "$dump"
   [[ $REPORT_CODE =~ ^[0-9]{3}$ ]] || REPORT_CODE=000
+  [[ $REPORT_CODE == 2?? ]] || REPORT_ERROR=$(answer_error "$(head -c 4096 "$answer" | tr -d '\0')")
+  rm -f "$dump" "$answer"
   if [[ -n $team ]] && ((t1 - t0 < 10000)); then REPORT_SKEW=$((((t0 + t1) / 2 - team) / 1000)); fi
-  printf '%s %s %s\n' "$((t1 / 1000))" "$REPORT_CODE" "${REPORT_SKEW:--}" >"$REPORT_DIR/last.new"
-  mv -f "$REPORT_DIR/last.new" "$REPORT_DIR/last"
   [[ $REPORT_CODE == 2?? ]]
+}
+
+# Notes the monitor's answer in REPORT_DIR/last, for status and the next reports: the HTTP status ($1), the error code
+# it named ($2), the runner name the report was for ($3) and this machine's clock skew ($4); a - for each one unknown
+note_answer() {
+  printf '%s %s %s %s %s\n' "$(date +%s)" "${1:-000}" "${4:--}" "${2:--}" "${3:--}" >"$REPORT_DIR/last.new"
+  mv -f "$REPORT_DIR/last.new" "$REPORT_DIR/last"
 }
 
 # _report, run by the report timer: judges the faults, then sends one report per runner name. The journal hears of
@@ -2174,11 +2215,11 @@ cmd_report() {
   [[ -f $CONF && -f $REPORT_KEY ]] || return 0
   load_node
   [[ -n ${NODE[REPORT_URL]-} ]] || return 0
-  local key name was='' working=false answered=''
+  local key name was='' working=false code='' error='' for_name='' skew='' c e n
   key=$(<"$REPORT_KEY")
   valid_report_key "$key" || die "$REPORT_KEY holds no report key; set one again: sudo node-runner set --report ${NODE[REPORT_URL]}"
   install -d -m 700 "$REPORT_DIR"
-  if [[ -f $REPORT_DIR/last ]]; then read -r _ was _ <"$REPORT_DIR/last" || true; fi
+  if [[ -f $REPORT_DIR/last ]] && read -r _ c _ e n _ <"$REPORT_DIR/last"; then was="$c ${e:--} ${n:--}"; fi
   report_registrations
   report_load
   report_facts
@@ -2189,15 +2230,17 @@ cmd_report() {
   for name in "${REPORT_NAMES[@]}"; do
     send_report "$(report_json "$name" "${F[phase]}" "$working" "$VERSION" "${NODE[CPUS]-}" "${NODE[MEMORY_GB]-}" \
       "${NODE[DISK_GB]-}" "$FAULTS_JSON")" "${NODE[REPORT_URL]}" "${NODE[REPORT_ID]-}" "$key" || true
-    answered=$REPORT_CODE
+    [[ -z $REPORT_SKEW ]] || skew=$REPORT_SKEW
+    if answer_stands "$code" "$REPORT_CODE"; then code=$REPORT_CODE error=$REPORT_ERROR for_name=$name; fi
   done
-  if [[ -n $answered && $answered != "$was" ]]; then
-    case $answered in
-      2??) say "node-runner: the monitor accepts this node's reports (HTTP $answered)" ;;
-      000) warn "no answer from the monitor; the next report goes in $REPORT_EVERY s" ;;
-      *) warn "the monitor refused this node's report (HTTP $answered); if its key was revoked or has expired, set a new one: sudo node-runner set --report ${NODE[REPORT_URL]}" ;;
-    esac
-  fi
+  ((${#REPORT_NAMES[@]})) || return 0
+  note_answer "$code" "$error" "$for_name" "$skew"
+  [[ "$code ${error:--} $for_name" != "$was" ]] || return 0
+  case $code in
+    2??) say "node-runner: the monitor accepts this node's reports (HTTP $code)" ;;
+    000) warn "no answer from the monitor to the report for $for_name: $(answer_hint "$code" "$error" "$for_name"); the next report goes in $REPORT_EVERY s" ;;
+    *) warn "the monitor's answer to the report for $for_name: $(answer_text "$code" "$error"); $(answer_hint "$code" "$error" "$for_name")" ;;
+  esac
   return 0
 }
 
@@ -2225,7 +2268,7 @@ read_report_key() {
 # set --report URL [--report-id ID] [--report-key-stdin], or set --report off. Reports turn on only once the monitor
 # has accepted a first one; until then nothing changes.
 set_report() {
-  local url=${OPT[report]} id=${OPT[report_id]-} key k name working=false fresh=0 tmp
+  local url=${OPT[report]} id=${OPT[report_id]-} key k name working=false fresh=0 tmp skew=''
   for k in cpus cores cpu_list memory disk proxy allow auto_update after_job cancel now; do
     [[ -z ${OPT[$k]-} ]] || die "--report changes nothing else; run set again for --${k//_/-}"
   done
@@ -2250,9 +2293,11 @@ set_report() {
   for name in "${REPORT_NAMES[@]}"; do
     if ! send_report "$(report_json "$name" "${F[phase]}" "$working" "$VERSION" "${NODE[CPUS]-}" "${NODE[MEMORY_GB]-}" "${NODE[DISK_GB]-}" '')" "$url" "$id" "$key"; then
       ((fresh == 0)) || rm -rf "$REPORT_DIR"
-      die "the monitor did not accept the report: $(answer_text "$REPORT_CODE"). Nothing was changed; check the address and the key"
+      die "the monitor did not accept the report for $name: $(answer_text "$REPORT_CODE" "$REPORT_ERROR"). Nothing was changed; $(answer_hint "$REPORT_CODE" "$REPORT_ERROR" "$name")"
     fi
+    [[ -z $REPORT_SKEW ]] || skew=$REPORT_SKEW
   done
+  note_answer "$REPORT_CODE" '' "${REPORT_NAMES[0]}" "$skew"
   # the key, readable by root only (mktemp makes the file 0600), then renamed into place
   tmp=$(mktemp "$REPORT_KEY.XXXXXX")
   printf '%s\n' "$key" >"$tmp"
@@ -2266,10 +2311,16 @@ set_report() {
 # For status: where reports go, the monitor's last answer, and the faults of the last report
 report_status() {
   reporting && [[ -n ${NODE[REPORT_URL]-} ]] || return 0
-  local at='' code='' last='none yet' since kind level cause count value name colour
-  if [[ -f $REPORT_DIR/last ]]; then read -r at code _ <"$REPORT_DIR/last" || true; fi
-  [[ ! $at =~ ^[0-9]+$ ]] || last="$(date -d "@$at" '+%H:%M:%S %Z'), $(answer_text "$code")"
+  local at='' code='' error='' for_name='' last='none yet' since kind level cause count value name colour
+  if [[ -f $REPORT_DIR/last ]]; then read -r at code _ error for_name _ <"$REPORT_DIR/last" || true; fi
+  [[ $error != - ]] || error=''
+  [[ $for_name != - ]] || for_name=''
+  if [[ $at =~ ^[0-9]+$ ]]; then
+    last="$(date -d "@$at" '+%H:%M:%S %Z'), $(answer_text "$code" "$error")"
+    [[ $code == 2?? || -z $for_name ]] || last+=" for $for_name"
+  fi
   say "  reports  to ${NODE[REPORT_URL]}${NODE[REPORT_ID]:+ (through Cloudflare Access)} every $REPORT_EVERY s; last: $last"
+  [[ ! $at =~ ^[0-9]+$ || $code == 2?? ]] || say "           $YELLOW$(answer_hint "$code" "$error" "${for_name:-this node}")$RESET"
   [[ -f $REPORT_DIR/faults ]] || return 0
   while IFS=$US read -r _ since kind level cause count value _ name _; do
     colour=$YELLOW

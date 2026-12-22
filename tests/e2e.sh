@@ -593,7 +593,16 @@ expect "it says how the monitor answered" grep -q 'refused (HTTP 401)' "$work/re
 expect "and not the key" not grep -qF -- "$key" "$work/refused.log"
 expect "nothing was changed" gone /etc/node-runner/report.key /etc/systemd/system/node-runner-report.timer /var/lib/node-runner/report
 expect "the address was not kept" grep -qx 'REPORT_URL=' /etc/node-runner/node.conf
-rm -f "$monitor/status"
+echo '{"error":"not_linked"}' >"$monitor/answer"
+echo 403 >"$monitor/status"
+printf '%s\n' "$key" | "$nr" set --report "$url" --report-id "$id" --report-key-stdin >"$work/unlinked.log" 2>&1
+code=${PIPESTATUS[1]}
+cat "$work/unlinked.log"
+expect "a key that no one has linked yet is refused as well" eq "$code" 1
+expect "it gives the monitor's reason" grep -q "report for $name: refused (HTTP 403: not_linked)" "$work/unlinked.log"
+expect "and what to do about it" grep -qF "link this key's Client ID to $name" "$work/unlinked.log"
+expect "again nothing was changed" gone /etc/node-runner/report.key /var/lib/node-runner/report
+rm -f "$monitor/status" "$monitor/answer"
 printf '%s\n' "$key" | "$nr" set --report "$url" --report-id "$id" --report-key-stdin >"$work/report.log" 2>&1
 code=${PIPESTATUS[1]}
 cat "$work/report.log"
@@ -690,13 +699,24 @@ systemctl start node-runner
 wait_for 90 "the runner listens again" listening_since "$heard" 1
 wait_for 20 "and the node is online" reported '.phase == "online"'
 
+echo '{"error":"wrong_name"}' >"$monitor/answer"
+echo 403 >"$monitor/status"
+systemctl start node-runner-report.service
+systemctl start node-runner-report.service
+journalctl -u node-runner-report -o cat --no-pager >"$work/report-journal.log"
+expect "the journal says so once, not at every report" eq "$(grep -c "report for $name: refused (HTTP 403: wrong_name)" "$work/report-journal.log")" 1
+expect "with what to do about it" grep -qF "link this key's Client ID to $name as well" "$work/report-journal.log"
+"$nr" status >"$work/status.log" 2>&1
+expect "status says so" grep -q "refused (HTTP 403: wrong_name) for $name" "$work/status.log"
+expect "and what to do" grep -qF "link this key's Client ID to $name as well" "$work/status.log"
+rm -f "$monitor/answer"
 echo 401 >"$monitor/status"
 systemctl start node-runner-report.service
-systemctl start node-runner-report.service
-expect "the journal says so once, not at every report" eq "$(journalctl -u node-runner-report -o cat --no-pager | grep -c 'refused this node.s report (HTTP 401)')" 1
-expect "status says so" bash -c "'$nr' status | grep -q 'refused (HTTP 401)'"
+expect "another answer is said again" eq "$(journalctl -u node-runner-report -o cat --no-pager | grep -c "report for $name: refused (HTTP 401)")" 1
+expect "the monitor's answers are not kept" eq "$(find /var/lib/node-runner/report -name 'answer.*' -o -name 'headers.*' | wc -l)" 0
 rm -f "$monitor/status"
 systemctl start node-runner-report.service
+expect "status says when it accepts reports again" bash -c "'$nr' status | grep -q 'accepted (HTTP 200)'"
 
 step "reports: off, and on again without Cloudflare Access"
 expect "set --report off succeeds" "$nr" set --report off
