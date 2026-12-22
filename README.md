@@ -52,7 +52,7 @@ jobs:
 
 ```sh
 sudo node-runner status              # what it is doing, its limits, its runners and the jobs done
-sudo node-runner set --cpus 6        # change the limits; CPU and memory changes apply at once
+sudo node-runner set --cpus 6        # change the limits; they apply at once, to running jobs too
 sudo node-runner set --memory 12
 sudo node-runner pause               # take no jobs, also after a reboot (waits for a running job)
 sudo node-runner resume
@@ -65,7 +65,9 @@ sudo node-runner uninstall           # remove the runner, the container and the 
 **CPUs.** `--cpus N` counts hardware threads, as `nproc` does. Whole cores are given first, starting from the
 highest-numbered core, so jobs and your own programs share as few cores as possible: on a 16-core, 32-thread processor
 `--cpus 8` is 4 whole cores. `--cores N` gives N whole cores with all their threads, and `--cpu-list 8-15,24-31`
-names the CPUs exactly. **Memory** is a hard limit for everything jobs run, without swap.
+names the CPUs exactly. **Memory** is a hard limit for everything jobs run, without swap. Changes apply to the
+running container, without a restart; only less memory waits until a running job has finished, because that job may
+already use more than the new limit and would be killed (`--now` lowers it at once all the same).
 
 **Restricted networks.** If GitHub is slow or blocked where the machine is, give the runner and its jobs an HTTP
 proxy: `--proxy http://127.0.0.1:7890` (a proxy on the machine itself) or `--proxy http://192.168.1.10:7890` (one on

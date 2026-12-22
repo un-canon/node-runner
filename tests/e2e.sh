@@ -265,6 +265,22 @@ heard=$(listening)
 expect "resume succeeds" "$nr" resume
 wait_for 90 "the runner listens again" listening_since "$heard" 1
 
+step "more memory applies during a job; less waits for the job to finish"
+echo 12 >"$runners/example-one/job"
+wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+started=$(date +%s)
+expect "set --memory 3 succeeds" "$nr" set --memory 3
+expect "more memory did not wait for the job ($(($(date +%s) - started))s)" bash -c "'$nr' status | grep -q 'running a job'"
+expect "the job sees 3 GB at once" eq "$(in_job 'cat /sys/fs/cgroup/memory.max')" $((3 * 1024 * 1024 * 1024))
+started=$(date +%s)
+"$nr" set --memory 2 >"$work/lower.log" 2>&1
+waited=$(($(date +%s) - started))
+expect "set said less memory waits for the job" grep -q 'jobs get less memory once it finishes' "$work/lower.log"
+expect "less memory waited for the job (${waited}s)" test "$waited" -ge 4
+expect "the job is done" not bash -c "'$nr' status | grep -q 'running a job'"
+expect "jobs see 2 GB after it" eq "$(in_job 'cat /sys/fs/cgroup/memory.max')" $((2 * 1024 * 1024 * 1024))
+expect "the unit keeps 2 GB for the next start" grep -qx 'MemoryMax=2G' /etc/systemd/system/node-runner.service
+
 step "one command changes the node at a time"
 flock /run/node-runner.lock sleep 6 &
 locker=$!
