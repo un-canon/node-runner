@@ -70,6 +70,14 @@ fields with `os_release KEY`.
 **Associative array keys use `_`: shfmt rewrites `OPT[cpu-list]` to `OPT[cpu - list]`, an arithmetic subscript.**
 - 2026-12-22: every `--token-stdin` and `--cpu-list` lookup read an empty value after formatting. Seen 1×.
 
+**A background job of a non-interactive shell ignores SIGINT: stop it with SIGTERM.** bash sets SIGINT and SIGQUIT to
+ignored for asynchronous commands when job control is off, so the runners the start script starts would never see
+an interrupt.
+- 2026-12-22: found while choosing the signal for the drain. Seen 1×.
+
+**`wait -n -p VAR` interrupted by a trapped signal returns with VAR unset: test it before use under `set -u`.**
+- 2026-12-22: "ended: unbound variable" in the first local run of the drain's start script. Seen 1×.
+
 **`nsenter` does not move a process into the target's cgroup.** A probe entered with nsenter alone saw the
 machine's CPUs, not the container's; write its PID to the container's `cgroup.procs` first.
 - 2026-12-22. Seen 1×.
@@ -83,13 +91,52 @@ machine's CPUs, not the container's; write its PID to the container's `cgroup.pr
 **`config.sh` takes the token from `ACTIONS_RUNNER_INPUT_TOKEN`.** That keeps it off the command line.
 - 2026-12-22: verified with a fake token, which reached GitHub's API (404). Seen 1×.
 
+**Waiting until a runner is idle never ends on a busy repository: stop it from taking jobs first, then wait for the
+running one.** A runner takes the next queued job as soon as its worker exits.
+- 2026-12-22: `unregister` on the first owner's machine waited through two jobs, until the person used `--now`.
+  Seen 1×.
+
+**Send stop signals to `Runner.Listener`, not to `run.sh`.** `run.sh` forwards none; the listener was killed at the
+service's stop timeout, GitHub kept its job "in progress" until the lease ran out (about 10 minutes), and deleting
+the runner failed meanwhile ("Sorry, there was a problem deleting your runner").
+- 2026-12-22: the rename on the first owner's machine; `run.sh` and `run-helper.sh` read in the runner's source.
+  Seen 1×.
+
+**Do not drain a runner with `run.sh --once`.** Its maintainers call it racy: a job can be handed to a runner that is
+exiting, and fails about 10 minutes later as lost.
+- 2026-12-22: actions/runner#510 and #4703; in Runner.cs a `--once` runner skips further job messages without
+  acknowledging them. Seen 1×.
+
+**A listener stopped between the worker's `Job result after all job steps finish` and its report leaves the job's
+result as it is and gets no new job.** The worker reports the result itself; the listener's last status was Busy.
+- 2026-12-22: read in JobRunner.cs, JobDispatcher.cs and BrokerMessageListener.cs (v2.339.1); the drain (ADR-0005)
+  relies on it. Not yet seen on a real runner. Seen 1×.
+
 ## Installing and updating
 
 **Every long command must leave a state that the same command can pick up again.** The first real install stopped
-at the start of debootstrap (cause unknown: a lost connection or Ctrl+C), and running it again was refused as
+at the start of debootstrap (its SSH window was closed, see below), and running it again was refused as
 "already installed", although no runner existed; `status` called the half-installed node "paused".
 - 2026-12-22: seen on the first owner's machine; `install` now continues when no runner is registered, `status` says
   "not set up", and an update whose container setup did not finish runs again the next time. Seen 1×.
+
+**A long child process must end with the command that started it: run it in the background, `wait` for it, and on
+HUP, INT and TERM end its whole process tree.** bash runs a trap only between commands and during `wait`, and wget
+survives SIGHUP on purpose (it moves its output to `wget-log` and goes on).
+- 2026-12-22: a closed SSH window ended the first owner's install; debootstrap and its wget went on as orphans, and
+  the second install built into the same directory at the same time. Seen 1×.
+
+**errexit holds inside a trap too: a `wait` for the process the trap has just killed returns 128+signal and ends the
+script there.** Write `wait "$pid" || true` in a trap.
+- 2026-12-22: the first version of the install's trap exited with 143, without its message and without removing its
+  temporary file; found by interrupting a real debootstrap against a mirror that never answers, before committing.
+  Seen 1×.
+
+**wget does not fall back from a stalled IPv6 connection to IPv4, as curl and apt do: give debootstrap a wgetrc that
+prefers IPv4 and times out.** A speed test with curl looks fine on such a network, because curl tries both.
+- 2026-12-22: on the first owner's machine each of debootstrap's downloads waited about 100 s over IPv6, while curl
+  measured 54 MB/s from the same mirror; `inet4_only = on` in the machine's `/etc/wgetrc` made the install fast.
+  Seen 1×.
 
 **A command that ends with "start the node" must keep a paused node paused.** `upgrade` enabled and started the
 service whenever a runner was registered, so it undid `pause`; an automatic update would have done so unattended.

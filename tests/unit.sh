@@ -209,7 +209,10 @@ script=$(register_script example-repo https://github.com/example/repo box-node h
 eq "$(grep -c "^export ACTIONS_RUNNER_INPUT_TOKEN='AABBCCDDEEFFGGHHIIJJKKLLMM123'$" <<<"$script")" 1
 eq "$(grep -c 'AABBCCDDEEFFGGHHIIJJKKLLMM123' <<<"$script")" 1
 eq "$(grep -c '^unset ACTIONS_RUNNER_INPUT_TOKEN$' <<<"$script")" 1
-eq "$(grep -c -- "--labels 'heavy'" <<<"$script")" 1
+
+it "every registration gets the node-runner label, before the owner's own labels"
+eq "$(grep -c -- "--labels 'node-runner,heavy'" <<<"$script")" 1
+eq "$(grep -c -- "--labels 'node-runner'$" <<<"$(register_script example-repo https://github.com/example/repo box-node '' '' AABBCCDDEEFFGGHHIIJJKKLLMM123)")" 1
 
 it "the setup script is valid bash, and so are the scripts it writes"
 NODE=([MIRROR]=http://mirrors.example.com/ubuntu/ [SECURITY_MIRROR]=http://security.example.com/ubuntu/ [PACKAGES]=ci [EXTRA_PACKAGES]='')
@@ -270,6 +273,12 @@ eq "$(
   printf '%s' "${NODE[AUTO_UPDATE]}"
 )" on
 
+it "debootstrap's downloads try IPv4 first, and a stalled one times out instead of hanging"
+rc=$(wgetrc_text)
+eq "$(grep -c '^prefer_family = IPv4$' <<<"$rc")" 1
+eq "$(grep -c '^connect_timeout = [1-9][0-9]*$' <<<"$rc")" 1
+eq "$(grep -c '^read_timeout = [1-9][0-9]*$' <<<"$rc")" 1
+
 it "the daily update runs node-runner update --auto at a random time, and catches up after the machine was off"
 service=$(update_service_text)
 eq "$(grep -c "^ExecStart=$BIN update --auto$" <<<"$service")" 1
@@ -279,6 +288,28 @@ timer=$(update_timer_text)
 eq "$(grep -c '^OnCalendar=daily$' <<<"$timer")" 1
 eq "$(grep -c '^RandomizedDelaySec=' <<<"$timer")" 1
 eq "$(grep -c '^Persistent=true$' <<<"$timer")" 1
+
+it "a planned change is described by what it changes"
+printf 'CPUS=8\nCPU_LIST=0-7\nMEMORY_GB=14\nPROXY=\nALLOW=\n' >"$tmp/now.conf"
+printf 'CPUS=8\nCPU_LIST=0-7\nMEMORY_GB=12\nPROXY=\nALLOW=\nSINCE=2026-12-22 09:40 UTC\n' >"$tmp/planned.conf"
+eq "$(planned_text "$tmp/now.conf" "$tmp/planned.conf")" 'memory 14 GB to 12 GB'
+printf 'CPUS=4\nCPU_LIST=4-7\nMEMORY_GB=14\nPROXY=http://192.0.2.1:3128\nALLOW=\n' >"$tmp/planned.conf"
+eq "$(planned_text "$tmp/now.conf" "$tmp/planned.conf")" 'CPUs 0-7 (8) to 4-7 (4), proxy none to http://192.0.2.1:3128'
+
+it "the limits a change touches are named; an unchanged node names none"
+declare -A NODE=([CPUS]=8 [CORES]='' [CPU_LIST]=0-7 [MEMORY_GB]=14 [PROXY]='' [ALLOW]='')
+declare -A saved=([CPUS]=8 [CORES]='' [CPU_LIST]=0-7 [MEMORY_GB]=14 [PROXY]='' [ALLOW]='')
+eq "$(changed_limits saved)" ''
+NODE[MEMORY_GB]=12 NODE[ALLOW]=192.0.2.5:3142
+eq "$(changed_limits saved)" 'MEMORY_GB ALLOW'
+
+it "the planned change's service runs before the container, also at boot, while a change waits"
+service=$(planned_service_text)
+eq "$(grep -c "^ExecStart=$BIN _apply-planned$" <<<"$service")" 1
+eq "$(grep -c "^ConditionPathExists=$PLANNED$" <<<"$service")" 1
+eq "$(grep -c "^Before=$UNIT$" <<<"$service")" 1
+eq "$(grep -c '^TimeoutStartSec=infinity$' <<<"$service")" 1
+eq "$(grep -c '^WantedBy=multi-user.target$' <<<"$service")" 1
 
 rm -rf "$tmp"
 printf '%s passed, %s failed\n' "$passed" "$failed"

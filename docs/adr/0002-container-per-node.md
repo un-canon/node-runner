@@ -34,6 +34,14 @@ Chromium's libraries and fonts for Playwright, NSIS and LLVM for cross-built Win
 Each machine gets one container, `/var/lib/node-runner/rootfs`, an Ubuntu 24.04 (noble) tree built with debootstrap
 from the machine's own apt mirror, run by `node-runner.service` with systemd-nspawn:
 
+- **Building it.** debootstrap downloads with wget, which, unlike curl and apt, does not fall back to IPv4 when an
+  IPv6 connection stalls, and by default waits 15 minutes for a silent server. node-runner hands it a wgetrc
+  (`WGETRC`) that prefers IPv4, gives up on a connection after 20 s or a silent transfer after 60 s, and tries 5
+  times. debootstrap runs in the background while the installer waits for it, so that an install that is stopped
+  (Ctrl+C, or SIGHUP from a closed SSH session) ends debootstrap and every process it started; the next install
+  builds the tree again from the start. Inside the container, apt reports its progress, which the installer prints
+  in steps of 20%.
+
 - **Who jobs are.** `--private-users=pick` maps the container to an unused range of 65536 user ids on the machine,
   with id-mapped ownership so the tree on disk stays owned by 0-65535 and needs no recursive chown. No init runs
   inside (`--as-pid2`: nspawn's stub reaps processes); the runners run as `runner` (uid 1001 inside), with
@@ -51,16 +59,25 @@ from the machine's own apt mirror, run by `node-runner.service` with systemd-nsp
   loopback, DNS to 169.254.1.1, and the endpoints the owner allows (`--allow`, a proxy on the local network); they
   reject private, shared, link-local, loopback, documentation, benchmark, multicast and reserved ranges, and the
   machine's own addresses, so a blocked connection fails at once. Inbound, only replies are accepted. A proxy on the
-  machine's loopback is the one exception: pasta forwards just that port (`-T PORT`).
+  machine's loopback is the one exception: pasta forwards just that port (`-T PORT`). When the machine has an IPv4
+  default route, pasta runs with `--ipv4-only`, so jobs get IPv4 only, as on GitHub's hosted runners: a network
+  whose IPv6 path stalls would otherwise stall every tool in a job that does not fall back the way curl does (seen
+  on the first owner's machine: about 100 s per download over IPv6, full speed over IPv4), and GitHub itself is
+  reached over IPv4. A machine without an IPv4 route, such as one behind NAT64, keeps IPv6.
 - **What jobs may use.** `AllowedCPUs=` (a cpuset, so `nproc` in a job shows the owner's number) and `MemoryMax=`
   with `MemorySwapMax=0`. `--cpus N` takes whole cores first, from the highest-numbered core down, so the machine's
   own programs and jobs share as few cores as possible; `--cores N` and `--cpu-list` say it exactly. `node-runner set`
   applies new limits to the running container (`systemctl set-property --runtime`) and writes them to the unit for
-  the next start. A copy is written to the container's own cgroup (`memory.max`, `cpu.max`), where jobs can read it
-  to size their test workers.
-- **Restarts.** A runner that exits with an error restarts the container (Restart=on-failure); one that GitHub removed
-  stays stopped. Stopping the service lets the runners finish cleanly (`--kill-signal=SIGRTMIN+3`: the stub sends
-  SIGTERM, then SIGHUP). `pause`, `set` and `upgrade` wait for a running job unless `--now` is given.
+  the next start. Less memory waits until a running job has finished (unless `--now`; ADR-0005): without swap, a job
+  that already uses more than the new limit is killed by the kernel. More memory and CPU changes apply at once; a
+  running job keeps the worker count it chose at its start. A copy is written to the container's own cgroup (`memory.max`,
+  `cpu.max`), where jobs can read it to size their test workers; it is written before the network comes up, so the
+  first job after a start, which the runners take as soon as they connect, reads it too.
+- **Restarts.** A runner that exits with an error restarts the container (Restart=on-failure), once the other runners
+  have finished their jobs; one that GitHub removed stays stopped. Stopping the service stops the runners' listeners
+  (`--kill-signal=SIGRTMIN+3`: the stub sends SIGTERM, then SIGHUP, and the start script passes SIGTERM to each
+  `Runner.Listener`). The commands that stop the runners first stop them from taking jobs and let a running job
+  finish, unless `--now` is given (ADR-0005).
 - **Job hooks.** Before and after each job, hooks record the job's CPU time and the installers it built in
   `_history/jobs.jsonl` and empty its checkout; `status` summarises them.
 
