@@ -182,6 +182,7 @@ expect "the token is in no process's environment" not bash -c "grep -lF '$token1
 
 step "the job hooks record each job and empty its checkout"
 history=$runners/example-one/_history/jobs.jsonl
+echo 1 >"$runners/example-one/job"
 wait_for 30 "the first job is recorded" test -s "$history"
 cpu_ms=$(sed -n '1s/.*"cpuMs":\([0-9]*\).*/\1/p' "$history")
 expect "its CPU time was measured (${cpu_ms:-none} ms)" test "${cpu_ms:-0}" -ge 500
@@ -199,14 +200,22 @@ expect "jobs see a 2 GB memory limit" eq "$(in_job 'cat /sys/fs/cgroup/memory.ma
 expect "the unit keeps the limits for the next start" grep -qx 'MemoryMax=2G' /etc/systemd/system/node-runner.service
 expect "node-runner check still passes" "$nr" check
 
-step "pause waits for a running job"
+step "pause lets a running job finish and takes no new one meanwhile"
 echo 15 >"$runners/example-one/job"
 wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
 started=$(date +%s)
-"$nr" pause | tee "$work/pause.log"
+"$nr" pause >"$work/pause.log" 2>&1 &
+pauser=$!
+sleep 3
+# another job waits in the queue, as on a busy repository: it must not keep the pause waiting
+echo 1 >"$runners/example-one/job"
+wait "$pauser"
+expect "pause succeeds" eq "$?" 0
 waited=$(($(date +%s) - started))
-expect "pause said it waits for the job" grep -q 'A job is running' "$work/pause.log"
+cat "$work/pause.log"
+expect "pause said it lets the job finish" grep -q 'A job is running' "$work/pause.log"
 expect "pause waited for the job (${waited}s)" test "$waited" -ge 5
+expect "the job queued meanwhile was not taken" test -f "$runners/example-one/job"
 expect "the service is stopped" not systemctl is-active --quiet node-runner
 expect "the service does not start at boot" not systemctl is-enabled --quiet node-runner
 expect "the job finished and was recorded" eq "$(wc -l <"$history")" 2
@@ -217,6 +226,39 @@ heard=$(listening)
 expect "resume succeeds" "$nr" resume
 expect "the service is active again" systemctl is-active --quiet node-runner
 expect "the service starts at boot again" systemctl is-enabled --quiet node-runner
+wait_for 60 "the runner listens again" listening_since "$heard" 1
+wait_for 30 "the job queued during the pause runs now" test ! -f "$runners/example-one/job"
+wait_for 30 "and is recorded" eq "$(wc -l <"$history")" 3
+
+step "a pause stopped while it waits leaves the node taking jobs"
+echo 10 >"$runners/example-one/job"
+wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+"$nr" pause >"$work/pause-stopped.log" 2>&1 &
+pauser=$!
+sleep 3
+kill -TERM "$pauser"
+wait "$pauser"
+expect "the stopped pause fails" test "$?" -ne 0
+expect "it says the node goes on taking jobs" grep -q 'takes jobs again' "$work/pause-stopped.log"
+wait_for 30 "the job finished" not bash -c "'$nr' status | grep -q 'running a job'"
+expect "the service is still active" systemctl is-active --quiet node-runner
+expect "it still starts at boot" systemctl is-enabled --quiet node-runner
+echo 1 >"$runners/example-one/job"
+wait_for 30 "the next job is taken" test ! -f "$runners/example-one/job"
+wait_for 30 "and finishes" not bash -c "'$nr' status | grep -q 'running a job'"
+
+step "pause --now cancels a running job, as GitHub's runner reports it, and stops at once"
+cancelled=$(journalctl -u node-runner -o cat --no-pager | grep -c 'fake runner: job cancelled')
+echo 120 >"$runners/example-one/job"
+wait_for 20 "a job is running" bash -c "'$nr' status | grep -q 'running a job'"
+started=$(date +%s)
+expect "pause --now succeeds" "$nr" pause --now
+waited=$(($(date +%s) - started))
+expect "it did not wait for the job (${waited}s)" test "$waited" -lt 60
+expect "the runner was told to stop, and cancelled the job" \
+  test "$(journalctl -u node-runner -o cat --no-pager | grep -c 'fake runner: job cancelled')" -gt "$cancelled"
+heard=$(listening)
+expect "resume succeeds" "$nr" resume
 wait_for 60 "the runner listens again" listening_since "$heard" 1
 
 step "a failed runner restarts the container"
