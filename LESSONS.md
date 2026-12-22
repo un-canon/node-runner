@@ -47,6 +47,25 @@ their job; real jobs run for minutes, past systemd's 90 s defaults, and only rea
 - 2026-12-22: the first planned change on the first owner's node left it stopped; the test now runs a job longer
   than 90 s while a change waits. Seen 1×.
 
+**A capability list in nspawn is computed as `(default | plus | NET_ADMIN with --private-network) & ~minus`: to
+keep a few, drop the others one by one.** `--drop-capability=all` wins over everything, and the payload as uid 0 also
+gets the kept capabilities as inheritable ones, which a child keeps unless it clears them (`setpriv --inh-caps=-all`).
+- 2026-12-22: read in nspawn.c (v255) for the start script of ADR-0008; `check` compares its capabilities with the
+  four it keeps (`00000000000001e0`). Seen 1×.
+
+**Never run a program of the container as the machine's root: run the machine's own in the container's namespace
+(`mount -N`, `nsenter --net`).** `nsenter --mount` takes the container's root directory with it, so the `mount` it
+ran was the container's: set-uid to the container's root, which the idmapped root file system shows the machine as
+an unprivileged id, it ran without root's rights. Not set-uid, it would have been a file the container's root can
+change, run as the machine's root.
+- 2026-12-22: 0.7.0's second CI run: the start stopped at the hidepid remount with "must be superuser to use
+  mount" (libmount's words for EPERM when the effective uid is not 0). Reproduced locally with a set-uid `mount` of
+  uid 100000 bound over `/usr/bin/mount` in a namespace; the machine's `mount -N` works there. Seen 1×.
+
+**A remount sets the mount's flags anew: name those to keep.** `mount -o remount,hidepid=invisible /proc` in the
+container's namespace dropped nspawn's `nosuid,nodev,noexec`; the remount now names them, and `check` makes sure.
+- 2026-12-22: seen in the same local reproduction. Seen 1×.
+
 ## pasta
 
 **Always pass `-t none -u none -T none -U none` (or the one port meant).** pasta's defaults (`auto`) forward every
@@ -72,9 +91,20 @@ the container's init runs under another uid. `ip netns attach` works the same wa
 
 **Run the end-to-end test before calling the installer done.** Each of the first four CI runs found a bug no unit
 test could (an apt mirror list, a shadowed variable, the namespace and the device policy above).
-- 2026-12-22. Seen 1×.
+- 2026-12-22. 0.7.0's first two CI runs found two more: the runner archive's owner, and the hidepid remount above.
+  Seen 1×.
 
 ## Bash
+
+**Run a container-side script on a development machine only with every directory it deletes in made private.** The
+user helpers' `find /tmp ... -uid N -exec rm -rf` ran in a namespace that had only `/etc` and `/home` of its own.
+- 2026-12-22: it deleted the development machine's files of uid 1001 and 1002 in `/tmp` (unpacked tools whose
+  archive kept its owner, ShellCheck and actionlint among them). Seen 1×.
+
+**Try an option of a tool with the one the container has.** Ubuntu 24.04's findutils 4.9 has no birth time
+(`-newerB`); the `find` of the development machine's shell, another implementation, had it.
+- 2026-12-22: the job-completed hook's first clean-up of `/tmp` by birth time found nothing in the container's `find`;
+  it now compares with a list of inodes the job-started hook makes. Seen 1×.
 
 **A function that fills its caller's variable by name (`printf -v "$1"`) must not have a local of a name callers
 use: the value lands in the local.** Prefix such locals with `__`.
@@ -151,6 +181,12 @@ the runner failed meanwhile ("Sorry, there was a problem deleting your runner").
 - 2026-12-22: the rename on the first owner's machine; `run.sh` and `run-helper.sh` read in the runner's source.
   Seen 1×.
 
+**Unpack the runner's archive with `tar --no-same-owner`.** Its files belong to "runner" in the archive, and tar run
+as root gives them to whoever has that name: the new directory belonged to uid 1001 before its registration had made
+its user.
+- 2026-12-22: the first version of 0.7.0 failed every first registration on CI ("uid 1001 belongs to a runner
+  already", e2e base, run 51188974539); GitHub's 2.339.1 archive lists `runner/runner` for every file. Seen 1×.
+
 **Do not drain a runner with `run.sh --once`.** Its maintainers call it racy: a job can be handed to a runner that is
 exiting, and fails about 10 minutes later as lost.
 - 2026-12-22: actions/runner#510 and #4703; in Runner.cs a `--once` runner skips further job messages without
@@ -160,6 +196,17 @@ exiting, and fails about 10 minutes later as lost.
 result as it is and gets no new job.** The worker reports the result itself; the listener's last status was Busy.
 - 2026-12-22: read in JobRunner.cs, JobDispatcher.cs and BrokerMessageListener.cs (v2.339.1); the drain (ADR-0005)
   relies on it. Not yet seen on a real runner. Seen 1×.
+
+**A job hook's background process must drop `RUNNER_TRACKING_ID` and every stream of the hook.** After the
+job-completed hook the worker ends every process that carries the job's `RUNNER_TRACKING_ID`; a hook that exits while
+a child keeps its stdout or stderr open is waited for 5 seconds and then killed with its process tree.
+- 2026-12-22: read in JobExtension.cs and ProcessInvoker.cs (v2.339.1) for the one-job lock of ADR-0008, whose holder
+  must outlive the hook; a stand-in worker in the end-to-end test now does the same clean-up. Seen 1×.
+
+**A process that waits for another by polling `/proc` must count a zombie as gone.** An exited worker stays in
+`/proc` (state Z) until its parent reaps it.
+- 2026-12-22: the one-job lock was released 1 to 2 seconds after the first job's worker had exited; with state Z
+  counted as gone, the next job started 23 ms after it. Seen 1×.
 
 ## Installing and updating
 

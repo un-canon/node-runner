@@ -40,6 +40,8 @@ job() {
   echo "$(date -u '+%Y-%m-%d %H:%M:%SZ'): Job example completed with result: $result"
 }
 
+# a file of the runner's own in /tmp, as .NET makes for the real one: it stays while the runner runs
+: >"/tmp/fake-runner-listener-$$"
 echo 'Connected to GitHub'
 echo "$(date -u '+%Y-%m-%d %H:%M:%SZ'): Listening for Jobs"
 while :; do

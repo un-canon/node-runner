@@ -3,7 +3,8 @@
 #
 # It installs node-runner for real (container, network, limits, service) with a stand-in for the GitHub runner
 # (tests/fake-runner), after an install that stops part way, then checks the isolation, the limits and live changes to
-# them, the job hooks, restarts, pause and resume, the proxy, a second registration, upgrade, the container's disk,
+# them, the job hooks, restarts, pause and resume, the proxy, a second registration (with a user of its own, and one job
+# at a time on the node), upgrade (also of a node whose runners shared one user), the container's disk,
 # reports to a stand-in monitor (tests/fake-monitor.sh) and the faults they carry,
 # updates from stand-in releases (tests make them from this script), and that uninstall leaves nothing behind.
 #
@@ -58,11 +59,18 @@ diagnostics() {
     ls -lan "$d/_diag" 2>&1 | tail -n 5
     tail -n 5 "$d/_history/jobs.jsonl" 2>&1
     grep -E '^(ACTIONS_RUNNER_HOOK|LANG)' "$d/.env" 2>&1
-    # the job-completed hook as a job runs it, with its errors shown
+    tail -n 6 "$d/steps.log" 2>&1
+    # the job-completed hook as a job of this runner runs it, as its user, with its errors shown
     systemctl is-active --quiet node-runner &&
-      in_job "cd '${d#/var/lib/node-runner/rootfs}' && id && sed 's/^record 2>.*/record/' /usr/local/lib/node-runner/job-completed.sh >/tmp/hook-trace.sh &&
-        RUNNER_WORKSPACE=\$PWD/_work/example GITHUB_WORKSPACE=\$PWD/_work/example/example sh -x /tmp/hook-trace.sh 2>&1 | tail -n 40; tail -n 2 _history/jobs.jsonl" 2>&1
+      "$nr" shell --runner "$(basename "$d")" -c "cd '${d#/var/lib/node-runner/rootfs}' && id && sed 's/^record 2>.*/record/' /usr/local/lib/node-runner/job-completed.sh >/tmp/hook-trace.\$\$.sh &&
+        RUNNER_WORKSPACE=\$PWD/_work/example GITHUB_WORKSPACE=\$PWD/_work/example/example sh -x /tmp/hook-trace.\$\$.sh 2>&1 | tail -n 40; tail -n 2 _history/jobs.jsonl" 2>&1
   done
+  # the node's state for the runners' supervisors, and the container's processes (uids as this machine sees them)
+  systemctl is-active --quiet node-runner && "$nr" shell -c 'cat /run/node-runner/state' 2>&1
+  local leader ns
+  leader=$(machinectl show node-runner --property=Leader --value 2>/dev/null) &&
+    ns=$(stat -Lc %i "/proc/$leader/ns/pid") &&
+    ps -eo pidns,uid,pid,ppid,stat,lstart,args | awk -v ns="$ns" '$1 == ns' | head -n 40
 }
 fail() {
   printf '\033[31mFAIL\033[0m  %s\n' "$*"
@@ -146,6 +154,16 @@ no_units() {
   listed=$(systemctl list-units --all --plain --no-legend 'node-runner*')
   [[ -z $listed ]] || {
     printf '      still listed: %s\n' "$listed"
+    return 1
+  }
+}
+# true when the job whose steps.log (tests/fake-runner/job.sh) is $2 began its steps after the job in $1 had ended
+ordered() {
+  local first second
+  first=$(sed -n 's/^exit //p' "$1" | tail -n 1)
+  second=$(sed -n 's/^start //p' "$2" | tail -n 1)
+  [[ -n $first && -n $second ]] && awk -v a="$first" -v b="$second" 'BEGIN { exit !(b > a) }' || {
+    printf '      the first job ended at %s, the second began its steps at %s\n' "${first:-?}" "${second:-?}"
     return 1
   }
 }
@@ -278,9 +296,19 @@ expect "node-runner check passes" "$nr" check
 expect "jobs see 2 CPUs" eq "$(in_job nproc)" 2
 expect "jobs see a 3 GB memory limit" eq "$(in_job 'cat /sys/fs/cgroup/memory.max')" $((3 * 1024 * 1024 * 1024))
 expect "jobs run as uid 1001 in the container" eq "$(in_job 'id -u')" 1001
+expect "a job sees only its own user's processes" eq "$(in_job 'for p in /proc/[0-9]*; do stat -c %u "$p"; done 2>/dev/null | sort -u')" 1001
 leader=$(machinectl show node-runner --property=Leader --value)
+proc_mount=$(awk '$5 == "/proc" && $(NF - 2) == "proc" { m = $6 " " $NF } END { print m }' "/proc/$leader/mountinfo")
+expect "the container's /proc hides other users' processes and is still nosuid, nodev and noexec ($proc_mount)" \
+  bash -c '[[ ,$1, == *,nosuid,* && ,$1, == *,nodev,* && ,$1, == *,noexec,* && ,$2, == *,hidepid=invisible,* ]]' _ \
+  "${proc_mount% *}" "${proc_mount#* }"
 host_uid=$(stat -c %u "/proc/$leader")
 expect "the container's processes are an unprivileged uid range on this machine ($host_uid)" test "$host_uid" -ge 65536
+start_pid=$(pgrep -P "$leader" | head -n 1)
+expect "the start script keeps only CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL" \
+  eq "$(sed -n 's/^CapEff:[[:space:]]*//p' "/proc/$start_pid/status")" 00000000000001e0
+expect "the runner's processes have none" \
+  eq "$(for p in $(pgrep -P "$start_pid"); do sed -n 's/^CapBnd:[[:space:]]*//p' "/proc/$p/status"; done | sort -u)" 0000000000000000
 expect "jobs reach the internet over HTTPS" in_job 'curl -fsS -o /dev/null --max-time 20 https://github.com'
 expect "sudo does not exist in the container" not in_job 'command -v sudo'
 expect "setuid programs do not elevate" not in_job 'su -c true root </dev/null'
@@ -297,6 +325,8 @@ step "the token was used once and stored nowhere"
 log=$runners/example-one/.config-log
 expect "config.sh got the token through its environment" grep -qx 'token-in-environment: yes' "$log"
 expect "config.sh ran as the runner user" grep -qx 'uid: 1001' "$log"
+expect "the runner's directory and home are its user's alone" \
+  eq "$(stat -c '%u %a' "$runners/example-one" "$rootfs/home/runner" | tr '\n' ' ')" "1001 700 1001 700 "
 expect "config.sh got the labels, node-runner's own first" grep -q -- '--labels node-runner,heavy,big' "$log"
 expect "the token is not in config.sh's arguments" not grep -qF "$token1" "$log"
 expect "the token is in no file of node-runner's" nowhere "$token1" /etc/node-runner /var/lib/node-runner /usr/local/sbin/node-runner /usr/local/lib/node-runner /run/node-runner /etc/systemd/system/node-runner.service
@@ -311,6 +341,8 @@ cpu_ms=$(sed -n '1s/.*"cpuMs":\([0-9]*\).*/\1/p' "$history")
 expect "its CPU time was measured (${cpu_ms:-none} ms)" test "${cpu_ms:-0}" -ge 500
 expect "the installer it built was recorded" grep -q '"name":"example-setup.exe","bytes":1000000' "$history"
 expect "the checkout was emptied" eq "$(find "$runners/example-one/_work/example/example" -mindepth 1 | wc -l)" 0
+expect "what the job left in /tmp went with it" eq "$(find "$rootfs/tmp" -maxdepth 1 -name 'example-*' | wc -l)" 0
+expect "what the runner made there before the job stays" test -n "$(find "$rootfs/tmp" -maxdepth 1 -name 'fake-runner-listener-*')"
 # the hooks run before the job reports its result to GitHub; the runner is busy until then
 wait_for 10 "status shows the runner idle once the job has reported" bash -c "'$nr' status | grep -q 'online, idle'"
 expect "status shows the job" bash -c "'$nr' status | grep -q '1 jobs done here'"
@@ -439,7 +471,7 @@ wait_for 60 "the container is back" systemctl is-active --quiet node-runner
 expect "the runner's environment has no proxy" not grep -qi 'proxy' "$runners/example-one/.env"
 expect "the proxy's port is out of reach again" not reachable 127.0.0.1 3128
 
-step "a second registration"
+step "a second registration: a user of its own"
 heard=$(listening)
 token2=$(token)
 printf '%s\n' "$token2" | "$nr" register --url https://github.com/example/two --labels heavy --runner-tarball "$work/runner.tgz" --token-stdin
@@ -447,17 +479,62 @@ expect "register succeeds" eq "${PIPESTATUS[1]}" 0
 wait_for 90 "both runners listen" listening_since "$heard" 2
 expect "status lists both" eq "$("$nr" status | grep -c 'runner   ')" 2
 expect "the second token is stored nowhere" nowhere "$token2" /etc/node-runner /var/lib/node-runner /run/node-runner
-# a job on each runner at once: both run in the node's one container, so its limits hold for the two together
+expect "config.sh of the second ran as its own user" grep -qx 'uid: 1002' "$runners/example-two/.config-log"
+expect "its directory and home are its user's alone" \
+  eq "$(stat -c '%u %a' "$runners/example-two" "$rootfs/home/runner2" | tr '\n' ' ')" "1002 700 1002 700 "
+expect "status says which user each runner runs as" \
+  eq "$("$nr" status | grep -oE 'runs as runner[0-9]*' | tr '\n' ' ')" "runs as runner runs as runner2 "
+expect "node-runner check passes, each runner on its own" "$nr" check
+expect "the second runner's jobs run as its user" eq "$("$nr" shell --runner example-two -c 'id -un')" runner2
+expect "they cannot read the first runner's files" not "$nr" shell --runner example-two -c 'ls -A /opt/actions-runner/example-one'
+expect "nor its home" not "$nr" shell --runner example-two -c 'ls -A /home/runner'
+expect "nor see its processes" not "$nr" shell --runner example-two -c \
+  'for p in /proc/[0-9]*; do [ "$(stat -c %u "$p" 2>/dev/null)" = 1001 ] && exit 0; done; exit 1'
+
+step "one job at a time on the node: a job of the other runner waits for it"
+# both run in the node's one container, so its limits hold for the two together
 mem_bytes=$(($(sed -n 's/^MEMORY_GB=//p' /etc/node-runner/node.conf) * 1024 * 1024 * 1024))
-started_before=$(said 'fake runner: job started') whole_before=$(said "job started, memory.max $mem_bytes")
-echo 6 >"$runners/example-one/job"
-echo 6 >"$runners/example-two/job"
-wait_for 20 "both runners run a job at once" workers 2
+whole_before=$(said "job started, memory.max $mem_bytes")
+waits_before=$(said 'node-runner: this node runs one job at a time') waited_before=$(said 'this job waited')
+rm -f "$runners/example-one/steps.log" "$runners/example-two/steps.log"
+echo 8 >"$runners/example-one/job"
+wait_for 20 "the first runner's job runs its steps" test -s "$runners/example-one/steps.log"
+echo 4 >"$runners/example-two/job"
+wait_for 20 "both runners took their job" workers 2
+wait_for 10 "the second job waits" test -e "$runners/example-two/_history/waiting"
+expect "its log says why" eq "$(said 'node-runner: this node runs one job at a time')" $((waits_before + 1))
+expect "status says it waits" bash -c "'$nr' status | grep -q 'runs as runner2; its job waits for the node'"
+expect "and that the first runs one" bash -c "'$nr' status | grep -q 'runs as runner; running a job'"
 expect "both jobs run in the service's cgroup, under its limits" workers_in_service_cgroup
 expect "the service's memory limit is the node's" eq "$(systemctl show node-runner --property=MemoryMax --value)" "$mem_bytes"
-wait_for 10 "both jobs said what they see" jobs_started $((started_before + 2))
-expect "each job sees all of it" eq "$(said "job started, memory.max $mem_bytes")" $((whole_before + 2))
-wait_for 30 "both jobs finish" workers 0
+wait_for 60 "both jobs finish" workers 0
+expect "the second job began its steps only once the first had ended" \
+  ordered "$runners/example-one/steps.log" "$runners/example-two/steps.log"
+expect "its log says how long it waited" eq "$(said 'this job waited')" $((waited_before + 1))
+expect "it is no longer marked as waiting" test ! -e "$runners/example-two/_history/waiting"
+expect "each job saw all of the node's memory" eq "$(said "job started, memory.max $mem_bytes")" $((whole_before + 2))
+wait_for 5 "no job holds the node's lock once both have ended" in_job 'flock -n /run/node-runner/job.lock true'
+
+step "an upgrade gives each runner of a node set up before 0.7.0 a user of its own"
+# the layout node-runner 0.6.0 left: the runners' files all the runner user's, and the container's setup older than
+# this node-runner
+expect "pause succeeds" "$nr" pause
+chown -R 1001:1001 "$runners/example-two"
+chown 1001:1001 "$runners"
+chmod 755 "$runners/example-one" "$runners/example-two"
+expect "(0.6.0 had no user for the second runner)" chroot "$rootfs" userdel --remove runner2
+sed -i 's/^UPKEEP=.*/UPKEEP=4/' /etc/node-runner/node.conf
+expect "register waits for the upgrade" not bash -c "printf '%s\n' '$(token)' |
+  '$nr' register --url https://github.com/example/three --runner-tarball '$work/runner.tgz' --token-stdin"
+expect "upgrade succeeds" "$nr" upgrade
+expect "the first runner keeps its user" eq "$(stat -c '%u %a' "$runners/example-one")" "1001 700"
+expect "the second gets one of its own" eq "$(stat -c '%u %a' "$runners/example-two" "$rootfs/home/runner2" | tr '\n' ' ')" "1002 700 1002 700 "
+expect "with every file of the second runner's" eq "$(find "$runners/example-two" ! -uid 1002 | wc -l)" 0
+expect "the runners' directories are root's" eq "$(stat -c '%u %a' "$runners")" "0 755"
+heard=$(listening)
+expect "resume succeeds" "$nr" resume
+wait_for 90 "both runners listen" listening_since "$heard" 2
+expect "node-runner check passes, each runner on its own" "$nr" check
 
 step "unregister one"
 heard=$(listening)
@@ -465,6 +542,8 @@ printf '%s\n' "$(token)" | "$nr" unregister example-two --token-stdin
 expect "unregister succeeds" eq "${PIPESTATUS[1]}" 0
 expect "its directory is gone" test ! -e "$runners/example-two"
 expect "its configuration is gone" test ! -e /etc/node-runner/runners/example-two.conf
+expect "its user is gone, with its home" not grep -q '^runner2:' "$rootfs/etc/passwd" "$rootfs/etc/group"
+expect "its home is gone" test ! -e "$rootfs/home/runner2"
 wait_for 90 "the other runner listens" listening_since "$heard" 1
 expect "status lists one runner" eq "$("$nr" status | grep -c 'runner   ')" 1
 
