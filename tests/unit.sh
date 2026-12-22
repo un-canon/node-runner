@@ -223,6 +223,38 @@ ok bash -n <(start_script)
 ok sh -n <(job_started_hook)
 ok sh -n <(job_completed_hook)
 
+it "the container's package progress comes out as apt reports it, not all at once when apt has finished"
+# apt_progress as the setup script defines it, with a stand-in apt-get that reports 50% and 90% downloaded (apt's last
+# report can come before 100%), then 100% installed, a second apart, with lines between them that add no fifth or carry
+# no percentage. awk is mawk, as in the container (Ubuntu's minimal system has no other).
+progress=$(sed -n '/^apt_progress() {$/,/^}$/p' <(setup_script))
+shim=$(mktemp -d)
+if command -v mawk >/dev/null; then ln -s "$(command -v mawk)" "$shim/awk"; fi
+timed=$(
+  PATH=$shim:$PATH
+  apt-get() {
+    if [[ " $* " == *' --print-uris '* ]]; then
+      printf "'http://mirrors.example.com/ubuntu/pool/a.deb' a.deb 2097152 SHA256:00\n"
+      return
+    fi
+    echo 'dlstatus:1:50.0000:Retrieving file 1 of 2' >&3
+    echo 'dlstatus:1:55.0000:Retrieving file 1 of 2 (1s remaining)' >&3
+    sleep 1
+    echo 'dlstatus:2:90.0000:Retrieving file 2 of 2' >&3
+    echo 'pmstatus:a:10:Preparing a' >&3
+    echo 'pmstatus:a:unknown:a stand-in line without a percentage' >&3
+    sleep 1
+    echo 'pmstatus:a:100:Installed a' >&3
+  }
+  set -euo pipefail
+  eval "$progress"
+  apt_progress packages install a | while IFS= read -r line; do printf '%s %s\n' "${EPOCHREALTIME//[!0-9]/}" "$line"; done
+)
+rm -rf "$shim"
+eq "$(cut -d' ' -f2- <<<"$timed")" $'    packages: 1 packages to download, 2 MB\n    packages: 40% downloaded\n    packages: 80% downloaded\n    packages: 100% installed'
+at() { grep -F "$1" <<<"$timed" | cut -d' ' -f1; }
+ok test $(($(at '100% installed') - $(at '40% downloaded'))) -ge 1500000
+
 it "a newer version has a higher major, minor or patch number, compared as numbers"
 ok version_newer 0.2.0 0.1.0
 ok version_newer 0.10.0 0.9.1
