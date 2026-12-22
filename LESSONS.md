@@ -167,6 +167,12 @@ the runner failed meanwhile ("Sorry, there was a problem deleting your runner").
 - 2026-12-22: the rename on the first owner's machine; `run.sh` and `run-helper.sh` read in the runner's source.
   Seen 1×.
 
+**Unpack the runner's archive with `tar --no-same-owner`.** Its files belong to "runner" in the archive, and tar run
+as root gives them to whoever has that name: the new directory belonged to uid 1001 before its registration had made
+its user.
+- 2026-12-22: the first version of 0.7.0 failed every first registration on CI ("uid 1001 belongs to a runner
+  already", e2e base, run 51188974539); GitHub's 2.339.1 archive lists `runner/runner` for every file. Seen 1×.
+
 **Do not drain a runner with `run.sh --once`.** Its maintainers call it racy: a job can be handed to a runner that is
 exiting, and fails about 10 minutes later as lost.
 - 2026-12-22: actions/runner#510 and #4703; in Runner.cs a `--once` runner skips further job messages without
