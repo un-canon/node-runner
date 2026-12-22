@@ -74,8 +74,15 @@ application for that path, and it can be revoked at Access at any time.
    - The report service has no start limit (`StartLimitIntervalSec=0`): with systemd's default, a burst of changes
      would make it refuse reports for a while and mark the unit failed. Each run is short, and nothing restarts it.
    - Nothing in the answer is acted on. The answer's `Team-Time` header (the monitor's clock) is read for the clock
-     check (item 6); the rest is ignored. Remote changes of the limits, if they come, need a switch of their own
-     and an ADR of their own.
+     check (item 6). Remote changes of the limits, if they come, need a switch of their own and an ADR of their own.
+   - A refusal can name its reason in a JSON body, as `{"error":"not_linked"}`. node-runner reads at most 64 KiB of
+     the answer into a file only root can read, looks for the code in its first 4 KiB, and deletes the file. It
+     keeps the code only when it is a plain word (letters, digits, `.`, `_`, `-`; at most 64), so the monitor's own
+     text is never printed. `set --report`, `status` and the journal show the code, the runner name the refused
+     report was for, and what to do. The codes it knows are a monitor's that links each key to runner names:
+     `not_linked` (no one has linked the key yet), `wrong_name` (the key is linked, but not to this runner name)
+     and `report_only` (the key may only send reports, and the address is another path). For a sign-in page (a
+     redirect), 401 or another 403 it says to set the key again; for 404, to check the address.
 6. **The faults node-runner finds.**
    - The kinds, levels and thresholds are those of the monitor's other nodes. Each fault's time is when its spell
      began. What the runs remember (the spells, journal cursors, recent kills and cut-off jobs) is kept in
@@ -115,6 +122,10 @@ application for that path, and it can be revoked at Access at any time.
   revokes the key at the monitor.
 - An expired or revoked key shows in `status` as a refused report. The monitor then shows that machine's last report
   as old, and after a day it shows GitHub's state alone. A new key is set with `set --report` again.
+- Cloudflare Access answers a service token it does not accept with 401 or 403, or, where the team has not turned on
+  strict service token authentication, with a redirect to its sign-in page. curl does not follow it, so the key goes
+  nowhere else, and the redirect shows as a refusal.
+- When a machine has several runner names and the monitor refuses some of them, `status` shows the first refusal.
 - Each runner name costs one small HTTPS request every 30 s.
 - Faults are judged only while reporting is on, because the judging is part of `_report`.
 - A job can write lines that look like the runner's to the container's output, which is the journal the runs read.
@@ -122,5 +133,6 @@ application for that path, and it can be revoked at Access at any time.
   key, reach the monitor as this machine, or change what the monitor shows of other machines. Jobs come from the
   repositories the node serves, whose people the owner already lets run code here (ADR-0002).
 - The end-to-end test reports to a local HTTPS listener. It checks every field and each fault it can bring about
-  (memory, disk, network, registration, clock, outdated, cut-off job), the phases, a refused report, and that the
+  (memory, disk, network, registration, clock, outdated, cut-off job), the phases, refused reports with and without
+  a reason, and that the
   key appears in no file but `report.key`, in no journal line, and in no process's arguments or environment.

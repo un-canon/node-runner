@@ -143,6 +143,17 @@ a first report, and turns reports on only if the monitor accepts it; otherwise n
 `/etc/node-runner/report.key`, readable by root only. It never goes on a command line, into a log or into the
 container, so jobs cannot read it. `status` shows where reports go, the monitor's last answer and the faults found.
 
+When the monitor refuses a report, `set --report`, `status` and the journal (`journalctl -u node-runner-report`) say
+how, for which runner name, and what to do. A monitor that links each key to runner names can name its reason:
+
+| The monitor answers | What to do |
+| --- | --- |
+| `403`, `not_linked` | no one has linked the key yet: on the monitor, link the key's Client ID to this runner name, then run `set --report` again |
+| `403`, `wrong_name` | the key is linked to other runner names: link it to this one as well |
+| `403`, `report_only` | the key may only send reports: the address is not the monitor's report address |
+| `401`, another `403`, or a sign-in page | the key (or the Client ID) is wrong, expired or revoked: set it again with `set --report` |
+| `404` | check the address |
+
 Every 30 s, and right after a change, the machine sends one report per runner name. A report holds only:
 
 | Field | What it holds |
